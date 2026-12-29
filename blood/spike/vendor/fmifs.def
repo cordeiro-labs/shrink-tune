@@ -1,0 +1,4 @@
+LIBRARY fmifs.dll
+EXPORTS
+  FormatEx
+  QueryAvailableFileSystemFormat

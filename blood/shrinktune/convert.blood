@@ -1,0 +1,494 @@
+namespace shrinktune.window
+
+// Runs the queue without blocking the window: one hidden process at a time,
+// looked at on every timer tick. A source file is only ever read.
+
+extern service Tools {
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn read_file(handle: u64, buffer: u64, count: u32, read: u64, overlapped: u64) -> i32 = "ReadFile";
+    fn create_process(application: u64, command: u64, process_security: u64, thread_security: u64, inherit: i32, flags: u32, environment: u64, folder: u64, startup: u64, info: u64) -> i32 = "CreateProcessW";
+    fn exit_code(process: u64, code: u64) -> i32 = "GetExitCodeProcess";
+    fn terminate(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn wait(process: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+    fn move_file(@ptr from: [u16], @ptr to: [u16]) -> i32 = "MoveFileW";
+    fn create_folder(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW";
+    fn process_id() -> u32 = "GetCurrentProcessId";
+    fn attributes_ex(@ptr path: [u16], level: u32, data: u64) -> i32 = "GetFileAttributesExW";
+}
+
+const IDLE: u64 = 0
+const PROBING: u64 = 1
+const ENCODING: u64 = 2
+const CHECKING: u64 = 3
+const DECODING: u64 = 4
+const SAMPLING: u64 = 5
+
+pub struct Job {
+    id: u64,
+    path: str,
+    /// "" for video, "mp3", or a picture request (see `parse_picture`).
+    spec: str,
+}
+
+pub struct Engine {
+    jobs: Vec<Job>,
+    cancelled: Vec<u64>,
+    output: str,
+    /// False when the output folder cannot be written: nothing is converted.
+    ready: bool,
+    /// The output folder of the current file, fixed when it starts.
+    target: str = "",
+    work: str,
+    next: u64 = 0,
+    step: u64 = 0,
+    process: u64 = 0,
+    id: u64 = 0,
+    path: str = "",
+    /// What the page asks for next, and what the current file is.
+    kind: str = "",
+    spec: str = "",
+    temp: str = "",
+    source_json: str = "",
+    shown: u64 = 0,
+    /// Samples done for the current file, and their total size.
+    sample: u64 = 0,
+    sampled: u64 = 0,
+    /// The "move originals to the Recycle Bin" box.
+    recycle: bool = false,
+    /// The box as it was when the current file started, and the source as it was then.
+    wanted: bool = false,
+    /// The format choice, and the one the current file started with.
+    av1: bool = true,
+    format_av1: bool = true,
+    /// Compression level (0 light, 1 medium, 2 strong) and MP3 rate, with the ones the current file started with.
+    level: u64 = 1,
+    format_level: u64 = 1,
+    rate: u64 = 192,
+    format_rate: u64 = 192,
+    stamp: str = "",
+    /// Messages for the page: "id|state|detail".
+    out: Vec<str>,
+}
+
+fn tell(mut e: Engine, state: str, detail: str) {
+    e.out.push("${e.id}|$state|$detail")
+}
+
+/// `.None` when the file cannot be read: never mistaken for "no errors".
+fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+}
+
+fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+}
+
+/// Size and write time, to tell whether a source changed; empty when unreadable.
+fn stamp_of(path: str) -> str needs { Tools, Host, std.Unsafe } {
+    let name = shrinktune.wide(path)
+    // WIN32_FILE_ATTRIBUTE_DATA (36 bytes): write time at 20, size at 28.
+    let data = memory(40)
+    let stamp = if Tools.attributes_ex(name.view_of(), 0, data) != 0 {
+        "${word(data + 16) >> 32}:${word(data + 24)}:${word(data + 32)}"
+    } else {
+        ""
+    }
+    let _ = Host.local_free(data)
+    stamp
+}
+
+/// Removes a file this program made. Never called with a source path.
+fn drop_temp(path: str) -> bool needs { std.sys.Fs } {
+    let ours = path.ends_with(".tmp.mp4") || path.ends_with(".tmp.mp3") || path.ends_with(".tmp.jpg") || path.ends_with(".tmp.webp")
+    if !ours { return false }
+    remove(path)
+}
+
+fn remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Starts a hidden process whose output and errors go to the work files.
+fn launch(program: str, args: Vec<str>, work: str) -> u64 needs { Tools, Host, std.Unsafe } {
+    // SECURITY_ATTRIBUTES (24 bytes) with bInheritHandle set.
+    let security = memory(24)
+    set_word(security, 24)
+    set_word(security + 16, 1)
+    let out_name = shrinktune.wide("$work.out")
+    let err_name = shrinktune.wide("$work.err")
+    let out = Tools.create_file(out_name.view_of(), 0x40000000, 3, security, 2, 0x80, 0)
+    let err = Tools.create_file(err_name.view_of(), 0x40000000, 3, security, 2, 0x80, 0)
+    // INVALID_HANDLE_VALUE
+    if out == std.u64.MAX || err == std.u64.MAX {
+        let _ = Tools.close(out)
+        let _ = Tools.close(err)
+        let _ = Host.local_free(security)
+        return 0
+    }
+    // STARTUPINFOW (104 bytes): STARTF_USESTDHANDLES at 60, handles at 80, 88, 96.
+    let startup = memory(104)
+    set_word(startup, 104)
+    set_word(startup + 56, 0x100 << 32)
+    set_word(startup + 88, out)
+    set_word(startup + 96, err)
+    let info = memory(24)
+    let command = utf16_block(shrinktune.command_line(program, args.view_of()))
+    // CREATE_NO_WINDOW
+    let started = Tools.create_process(0, command, 0, 0, 1, 0x08000000, 0, 0, startup, info)
+    let process = if started != 0 { word(info) } else { 0 }
+    if started != 0 { let _ = Tools.close(word(info + 8)) }
+    let _ = Tools.close(out)
+    let _ = Tools.close(err)
+    for block in [security, startup, info, command] { let _ = Host.local_free(block) }
+    process
+}
+
+fn run(mut e: Engine, step: u64, program: str, args: Vec<str>) needs { Tools, Host, std.Unsafe } {
+    let work = e.work.clone()
+    e.process = launch(program, args, work)
+    e.step = step
+    if e.process == 0 {
+        e.out.push("0|missing|")
+        finish(mut e, "failed", "ffmpeg is not installed")
+    }
+}
+
+fn finish(mut e: Engine, state: str, detail: str) {
+    tell(mut e, state, detail)
+    e.step = IDLE
+}
+
+/// The name the new file takes, before numbering.
+fn final_stem(e: Engine) -> (str, str) needs { shrinktune.Text } {
+    let name = shrinktune.file_name(e.path)
+    let stem = shrinktune.stem(name)
+    if e.spec == "mp3" { return (shrinktune.radio_name(stem), "mp3") }
+    if shrinktune.parse_picture(e.spec) is .Some(picture) {
+        let suffix = shrinktune.picture_suffix(picture.format)
+        return ("$stem$suffix", shrinktune.picture_extension(picture, name))
+    }
+    (stem, "mp4")
+}
+
+fn temp_path(e: Engine, extension: str) -> str needs { Tools } {
+    let stem = shrinktune.stem(shrinktune.file_name(e.path))
+    "${e.target}\\$stem.${Tools.process_id()}-${e.id}.tmp.$extension"
+}
+
+/// The first bytes of a file, where ffmpeg writes the tags. A whole song is never loaded.
+fn start_of(path: str) -> Vec<u8> needs { Tools, Host, std.Unsafe } {
+    let out = Vec.new<u8>()
+    let name = shrinktune.wide(path)
+    // GENERIC_READ, shared, OPEN_EXISTING
+    let file = Tools.create_file(name.view_of(), 0x80000000, 3, 0, 3, 0x80, 0)
+    if file == std.u64.MAX { return out }
+    let block = memory(8192)
+    let count = memory(8)
+    if Tools.read_file(file, block, 8192, count, 0) != 0 {
+        let bytes = std.ffi.MutPtr.from_raw<u8>(block)
+        let total = word(count) & 0xFFFFFFFF
+        for i in 0..total { out.push(bytes.add(i).read()) }
+    }
+    let _ = Tools.close(file)
+    let _ = Host.local_free(block)
+    let _ = Host.local_free(count)
+    out
+}
+
+/// The mark inside the MP3. A 128 kbps song has its own, so the same file can exist in both rates;
+/// 192 keeps the mark the app has always written.
+fn song_tag(e: Engine) -> str needs { shrinktune.Text } {
+    let tag = shrinktune.source_tag(shrinktune.file_name(e.path))
+    if e.format_rate == 128 { tag.replace("radio:", "radio128:") } else { tag }
+}
+
+/// True when the Radio folder already holds the song made from this file at this rate.
+fn song_there(e: Engine) -> bool needs { Tools, Host, shrinktune.Text, std.sys.Fs, std.Unsafe } {
+    let tag = song_tag(e)
+    let base = shrinktune.radio_name(shrinktune.stem(shrinktune.file_name(e.path)))
+    let n: u64 = 1
+    while n < 1000 {
+        let song = "${e.target}\\${shrinktune.numbered_name(base, "mp3", n)}"
+        if !there(song) { return false }
+        let data = start_of(song)
+        if shrinktune.holds(data.view_of(), tag) { return true }
+        n += 1
+    }
+    false
+}
+
+fn begin(mut e: Engine) needs { Tools, Host, shrinktune.Text, std.sys.Fs, std.Unsafe } {
+    while e.step == IDLE && e.next < e.jobs.len() {
+        e.id = e.jobs[e.next].id
+        e.path = e.jobs[e.next].path.clone()
+        e.spec = e.jobs[e.next].spec.clone()
+        e.next += 1
+        if e.cancelled.contains(e.id) { continue }
+        e.temp = ""
+        e.target = e.output.clone()
+        // Only a converted video may replace its original.
+        e.wanted = e.recycle && e.spec.is_empty()
+        e.format_av1 = e.av1
+        e.format_level = e.level
+        e.format_rate = e.rate
+        e.stamp = stamp_of(e.path)
+        e.source_json = ""
+        e.shown = 0
+        if !e.ready {
+            finish(mut e, "failed", "the output folder cannot be used")
+            continue
+        }
+        tell(mut e, "working", "0")
+        if e.spec == "mp3" {
+            e.target = "${e.output}\\Radio"
+            let folder = shrinktune.wide(e.target)
+            let _ = Tools.create_folder(folder.view_of(), 0)
+        }
+        if shrinktune.parse_picture(e.spec) is .Some(picture) {
+            e.temp = temp_path(e, shrinktune.picture_extension(picture, shrinktune.file_name(e.path)))
+            let args = shrinktune.picture_args(e.path, picture, e.temp)
+            run(mut e, ENCODING, "ffmpeg", args)
+        } else {
+            let args = shrinktune.probe_args(e.path)
+            run(mut e, PROBING, "ffprobe", args)
+        }
+    }
+}
+
+fn sample_path(e: Engine) -> str {
+    "${e.work}.sample.tmp.mp4"
+}
+
+fn encode(mut e: Engine) needs { Tools, Host, std.sys.Fs, std.Unsafe } {
+    tell(mut e, "working", "0")
+    // The previous video's progress must not be read as this one's.
+    let _ = remove("${e.work}.progress")
+    let args = shrinktune.window_encode_args(e.path, e.source_json, e.temp, "${e.work}.progress", e.format_av1, e.format_level)
+    run(mut e, ENCODING, "ffmpeg", args)
+}
+
+fn take_sample(mut e: Engine) needs { Tools, Host, std.sys.Fs, std.Unsafe } {
+    let _ = drop_temp(sample_path(e))
+    let args = shrinktune.sample_args(e.path, e.source_json, e.sample, sample_path(e), e.format_av1, e.format_level)
+    run(mut e, SAMPLING, "ffmpeg", args)
+}
+
+/// Moves the approved file to its final name without replacing anything.
+fn keep(mut e: Engine) needs { Tools, Host, shrinktune.Win, shrinktune.Text, std.sys.Fs, std.Unsafe } {
+    let before = size_of(e.path)
+    let after = size_of(e.temp)
+    if after == 0 || before == 0 {
+        let _ = drop_temp(e.temp)
+        finish(mut e, "failed", "the size could not be read")
+        return
+    }
+    // A banner or an MP3 is a different file, not a smaller copy: it is kept at any size.
+    let must_shrink = e.spec.is_empty() || e.spec.starts_with("img:light:")
+    if must_shrink && after >= before {
+        let _ = drop_temp(e.temp)
+        finish(mut e, "kept", "")
+        return
+    }
+    let (stem, extension) = final_stem(e)
+    let n: u64 = 1
+    while n < 1000 {
+        let target = "${e.target}\\${shrinktune.numbered_name(stem, extension, n)}"
+        if !there(target) {
+            let from = shrinktune.wide(e.temp)
+            let to = shrinktune.wide(target)
+            if Tools.move_file(from.view_of(), to.view_of()) != 0 {
+                // Only now, with the new file saved under its final name.
+                let fate = fate_of(e, before)
+                finish(mut e, "done", "$after;$fate")
+                return
+            }
+        }
+        n += 1
+    }
+    // The verified file stays under its temporary name rather than being lost.
+    finish(mut e, "failed", "could not rename; the new file is ${shrinktune.file_name(e.temp)}")
+}
+
+/// The box must be ticked both when the file started and now.
+fn fate_of(e: Engine, size: u64) -> str needs { Tools, Host, shrinktune.Win, std.sys.Fs, std.Unsafe } {
+    let wanted = e.wanted && e.recycle
+    if !wanted { return "" }
+    let path = e.path.clone()
+    let unchanged = !e.stamp.is_empty() && stamp_of(path) == e.stamp
+    let blocker = shrinktune.bin_blocker(path, size)
+    shrinktune.dispose(path, wanted, unchanged, blocker, { p => try { shrinktune.recycle(p)? } catch { std.sys.IoError { .. } => false } })
+}
+
+fn advance(mut e: Engine, code: u64) needs { Tools, Host, shrinktune.Win, shrinktune.Text, std.sys.Fs, std.Unsafe } {
+    let .Some(out) = text_of("${e.work}.out") else {
+        let _ = drop_temp(e.temp)
+        finish(mut e, "failed", "a work file could not be read")
+        return
+    }
+    if e.step == PROBING && e.spec == "mp3" {
+        if code != 0 || !shrinktune.has_audio(out) {
+            finish(mut e, "failed", "no sound could be read from this file")
+        } else if song_there(e) {
+            finish(mut e, "already", "")
+        } else {
+            e.source_json = out
+            e.temp = temp_path(e, "mp3")
+            let tag = song_tag(e)
+            // The previous file's progress must not be read as this one's.
+            let _ = remove("${e.work}.progress")
+            let args = shrinktune.mp3_args(e.path, tag, e.temp, "${e.work}.progress", e.format_rate)
+            run(mut e, ENCODING, "ffmpeg", args)
+        }
+    } else if e.step == PROBING {
+        let verdict = shrinktune.source_verdict(out)
+        if code != 0 || verdict == shrinktune.Source.Unreadable {
+            finish(mut e, "failed", "could not read this video")
+        } else if verdict == shrinktune.Source.Marked {
+            finish(mut e, "already", "")
+        } else {
+            e.source_json = out
+            let stem = shrinktune.stem(shrinktune.file_name(e.path))
+            e.temp = "${e.target}\\$stem.${Tools.process_id()}-${e.id}.tmp.mp4"
+            if shrinktune.sampled_duration(e.source_json) > 0.0 {
+                e.sample = 0
+                e.sampled = 0
+                tell(mut e, "sampling", "")
+                take_sample(mut e)
+            } else {
+                encode(mut e)
+            }
+        }
+    } else if e.step == SAMPLING {
+        let size = if code == 0 { size_of(sample_path(e)) } else { 0 }
+        let _ = drop_temp(sample_path(e))
+        e.sampled += size
+        e.sample += 1
+        // A sample that fails proves nothing: convert, and judge the real file.
+        if size == 0 {
+            encode(mut e)
+        } else if e.sample < shrinktune.SAMPLES {
+            take_sample(mut e)
+        } else if shrinktune.not_worth(e.sampled, e.source_json, size_of(e.path)) {
+            finish(mut e, "kept", "")
+        } else {
+            encode(mut e)
+        }
+    } else if e.step == ENCODING && !e.spec.is_empty() {
+        if code != 0 || size_of(e.temp) == 0 {
+            let _ = drop_temp(e.temp)
+            finish(mut e, "failed", "the conversion failed")
+        } else if e.spec == "mp3" {
+            tell(mut e, "checking", "")
+            let args = shrinktune.probe_args(e.temp)
+            run(mut e, CHECKING, "ffprobe", args)
+        } else {
+            tell(mut e, "checking", "")
+            let args = shrinktune.decode_args(e.temp)
+            run(mut e, DECODING, "ffmpeg", args)
+        }
+    } else if e.step == ENCODING {
+        if code != 0 || !there(e.temp) {
+            let _ = drop_temp(e.temp)
+            finish(mut e, "failed", if e.format_av1 { "AV1 could not convert it (very small video or no recent NVIDIA card); try H.264" } else { "the conversion failed" })
+        } else {
+            tell(mut e, "checking", "")
+            let args = shrinktune.probe_args(e.temp)
+            run(mut e, CHECKING, "ffprobe", args)
+        }
+    } else if e.step == CHECKING {
+        let problem = if code != 0 { "the new file could not be read" } else if e.spec == "mp3" { shrinktune.mp3_problem(e.source_json, out) } else { shrinktune.result_problem(e.source_json, out, e.format_av1) }
+        if problem.is_empty() {
+            let args = shrinktune.decode_args(e.temp)
+            run(mut e, DECODING, "ffmpeg", args)
+        } else {
+            let _ = drop_temp(e.temp)
+            finish(mut e, "failed", problem)
+        }
+    } else if e.step == DECODING {
+        let clean = if text_of("${e.work}.err") is .Some(errors) { errors.trim().is_empty() } else { false }
+        if code != 0 || !out.trim().is_empty() || !clean {
+            let _ = drop_temp(e.temp)
+            finish(mut e, "failed", "errors while decoding the new file")
+        } else {
+            keep(mut e)
+        }
+    }
+}
+
+/// Called on every timer tick and after every message.
+pub fn pump(mut e: Engine) needs { Tools, Host, shrinktune.Win, shrinktune.Text, std.sys.Fs, std.Unsafe } {
+    if e.step != IDLE {
+        let cell = memory(8)
+        let ok = Tools.exit_code(e.process, cell)
+        let code = word(cell) & 0xFFFFFFFF
+        let _ = Host.local_free(cell)
+        // 259 = STILL_ACTIVE
+        // A new file that already reached the source size cannot be kept.
+        let before = if e.step == ENCODING && e.spec.is_empty() { size_of(e.path) } else { 0 }
+        if ok != 0 && code == 259 && before > 0 && size_of(e.temp) >= before {
+            abort(mut e)
+            tell(mut e, "kept", "")
+        } else if ok != 0 && code == 259 {
+            if e.step == ENCODING {
+                let now = shrinktune.percent(text_of("${e.work}.progress") ?? "", e.source_json)
+                if now > e.shown {
+                    e.shown = now
+                    tell(mut e, "working", "$now")
+                }
+            }
+        } else {
+            let _ = Tools.close(e.process)
+            advance(mut e, if ok != 0 { code } else { 1 })
+        }
+    }
+    begin(mut e)
+}
+
+/// Stops the running process and removes its temporary file.
+fn abort(mut e: Engine) needs { Tools, std.sys.Fs } {
+    if e.step == IDLE { return }
+    let _ = Tools.terminate(e.process, 1)
+    let _ = Tools.wait(e.process, 5000)
+    let _ = Tools.close(e.process)
+    let _ = drop_temp(e.temp)
+    let _ = drop_temp(sample_path(e))
+    e.step = IDLE
+}
+
+pub fn cancel(mut e: Engine, id: u64) needs { Tools, std.sys.Fs } {
+    e.cancelled.push(id)
+    if e.step != IDLE && e.id == id {
+        abort(mut e)
+        tell(mut e, "cancelled", "")
+    } else {
+        for i in e.next..e.jobs.len() {
+            if e.jobs[i].id == id { e.out.push("$id|cancelled|") }
+        }
+    }
+}
+
+pub fn enqueue(mut e: Engine, id: u64, path: str) {
+    for i in 0..e.jobs.len() {
+        let pending = i >= e.next || (e.step != IDLE && e.jobs[i].id == e.id)
+        if pending && !e.cancelled.contains(e.jobs[i].id) && e.jobs[i].spec == e.kind && shrinktune.same(e.jobs[i].path, path) {
+            e.out.push("$id|duplicate|")
+            return
+        }
+    }
+    e.jobs.push(Job { id, path: path.clone(), spec: e.kind.clone() })
+}
+
+pub fn shutdown(mut e: Engine) needs { Tools, std.sys.Fs } {
+    abort(mut e)
+    for ext in ["out", "err", "progress"] { let _ = remove("${e.work}.$ext") }
+}

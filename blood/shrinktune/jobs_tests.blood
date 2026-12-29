@@ -1,0 +1,90 @@
+namespace shrinktune
+
+const SOURCE: str = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\"},{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}],\"format\":{\"duration\":\"10.0\"}}"
+const GOOD: str = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\"},{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}],\"format\":{\"duration\":\"10.2\",\"tags\":{\"comment\":\"CONVERTIDO_LEVE\"}}}"
+
+test "a command line keeps spaces, quotes and trailing backslashes" {
+    let args = Vec.new<str>()
+    args.push("C:\\my videos\\a.mp4")
+    args.push("say \"hi\"")
+    args.push("C:\\dir\\")
+    assert(command_line("ffmpeg", args.view_of()) == "\"ffmpeg\" \"C:\\my videos\\a.mp4\" \"say \\\"hi\\\"\" \"C:\\dir\\\\\"")
+}
+
+test "the source is skipped when marked and refused when unreadable" {
+    assert(source_verdict(SOURCE) == Source.Ready)
+    assert(source_verdict(GOOD) == Source.Marked)
+    assert(source_verdict("") == Source.Unreadable)
+    assert(source_verdict("{\"format\":{\"duration\":\"3\"}}") == Source.Unreadable)
+}
+
+test "a result passes only with the marker and the same length" {
+    assert(result_problem(SOURCE, GOOD, false) == "")
+    assert(result_problem(SOURCE, SOURCE, false) == "the converted marker was not written")
+    assert(result_problem(SOURCE, "", false) == "the new file could not be read")
+}
+
+test "progress is a percentage that never reaches 100" {
+    assert(percent("out_time_us=N/A\n", SOURCE) == 0)
+    assert(percent("out_time_us=2500000\nprogress=continue\n", SOURCE) == 25)
+    assert(percent("out_time_us=2500000\nout_time_us=99000000\n", SOURCE) == 99)
+}
+
+test "output names are numbered, never reused" {
+    assert(output_name("clip", 1) == "clip.mp4")
+    assert(output_name("clip", 3) == "clip (3).mp4")
+}
+
+test "the encode command adds progress and keeps the marker" {
+    let args = window_encode_args("in.mov", SOURCE, "out.tmp.mp4", "p.txt", false, 0)
+    let line = command_line("ffmpeg", args.view_of())
+    assert(line.contains("\"-progress\" \"p.txt\""))
+    assert(line.contains("\"-c:a\" \"copy\""))
+    assert(line.contains("\"comment=CONVERTIDO_LEVE\""))
+    assert(!line.contains("-stats\" \"-i"))
+}
+
+fn works(_path: str) -> bool { true }
+
+fn fails_to_move(_path: str) -> bool { false }
+
+test "a source is recycled only when asked, unchanged and safe for the bin" {
+    assert(dispose("a.mp4", false, true, .None, { p => works(p) }) == "")
+    assert(dispose("a.mp4", true, false, .None, { p => works(p) }) == "it changed while converting")
+    assert(dispose("a.mp4", true, true, .Some("on a network drive"), { p => works(p) }) == "on a network drive")
+    assert(dispose("a.mp4", true, true, .None, { p => works(p) }) == "recycled")
+    assert(dispose("a.mp4", true, true, .None, { p => fails_to_move(p) }) == "it could not be moved")
+}
+
+test "a long video is skipped when its samples predict no gain" {
+    let long = "{\"format\":{\"duration\":\"240\"}}"
+    assert(sampled_duration(SOURCE) == 0.0)
+    assert(!not_worth(999999, SOURCE, 10))
+    // 24 sampled seconds of 240: the prediction is ten times the samples.
+    assert(not_worth(100, long, 1000))
+    assert(!not_worth(99, long, 1000))
+    assert(!not_worth(0, long, 1000))
+    let args = sample_args("in.mp4", long, 1, "s.tmp.mp4", false, 0)
+    assert(command_line("ffmpeg", args.view_of()).contains("\"-ss\" \"120\" \"-t\" \"8\" \"-i\" \"in.mp4\""))
+}
+
+test "the level sets the quality of both encoders and of the samples" {
+    let long = "{\"format\":{\"duration\":\"240\"}}"
+    let strong = window_encode_args("in.mov", SOURCE, "o.tmp.mp4", "p.txt", true, 2)
+    assert(command_line("ffmpeg", strong.view_of()).contains("\"-cq\" \"48\""))
+    let medium = sample_args("in.mp4", long, 1, "s.tmp.mp4", true, 1)
+    assert(command_line("ffmpeg", medium.view_of()).contains("\"-cq\" \"42\""))
+    let h264 = window_encode_args("in.mov", SOURCE, "o.tmp.mp4", "p.txt", false, 1)
+    assert(command_line("ffmpeg", h264.view_of()).contains("\"-crf\" \"26\""))
+}
+
+test "the AV1 choice changes only the video encoder, and the result must match it" {
+    let args = window_encode_args("in.mov", SOURCE, "out.tmp.mp4", "p.txt", true, 0)
+    let line = command_line("ffmpeg", args.view_of())
+    assert(line.contains("\"-c:v\" \"av1_nvenc\" \"-preset\" \"p6\" \"-rc\" \"vbr\" \"-cq\" \"36\" \"-b:v\" \"0\" \"-pix_fmt\""))
+    assert(!line.contains("libx264"))
+    assert(!line.contains("-crf"))
+    assert(line.contains("\"comment=CONVERTIDO_LEVE\""))
+    assert(result_problem(SOURCE, GOOD, true) == "the new video has the wrong format")
+    assert(result_problem(SOURCE, GOOD.replace("h264", "av1"), true) == "")
+}

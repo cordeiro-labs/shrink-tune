@@ -1,0 +1,197 @@
+namespace shrinktune
+
+// Pure rules of the MP3 and Image tabs. Nothing here touches Windows.
+
+/// What the page asked for: a format, the JPEG/WebP quality and the part to keep,
+/// in ten-thousandths of the picture as it is shown (after camera rotation).
+pub struct Picture {
+    format: str,
+    quality: u64,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+}
+
+const WHOLE: u64 = 10000
+
+fn number_at(text: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+/// Reads "img:<format>:<quality>:<x>:<y>:<w>:<h>"; `.None` for anything else.
+pub fn parse_picture(spec: str) -> Option<Picture> {
+    if !spec.starts_with("img:") { return .None }
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..spec.len() {
+        if spec.byte(i) == 58 {
+            parts.push(spec[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(spec[start..spec.len()].clone())
+    if parts.len() != 7 { return .None }
+    let format = parts[1].clone()
+    if format != "light" && format != "linkedin" && format != "youtube" && format != "avatar" { return .None }
+    let numbers = Vec.new<u64>()
+    for i in 2..7 {
+        let .Some(n) = number_at(parts[i]) else { return .None }
+        numbers.push(n)
+    }
+    let picture = Picture { format: format.clone(), quality: numbers[0], x: numbers[1], y: numbers[2], w: numbers[3], h: numbers[4] }
+    if picture.quality < 40 || picture.quality > 95 { return .None }
+    if picture.w == 0 || picture.h == 0 || picture.x + picture.w > WHOLE || picture.y + picture.h > WHOLE { return .None }
+    .Some(picture)
+}
+
+/// Width and height of the finished file; (0, 0) keeps the source size.
+pub fn target_size(format: str) -> (u64, u64) {
+    if format == "linkedin" { return (1584, 396) }
+    if format == "youtube" { return (2560, 1440) }
+    if format == "avatar" { return (800, 800) }
+    (0, 0)
+}
+
+fn is_jpeg(name: str) -> bool {
+    let low = lower(name)
+    low.ends_with(".jpg") || low.ends_with(".jpeg")
+}
+
+/// Banners and avatars are JPEG. A lighter copy of a PNG or WebP is WebP, which keeps transparency.
+pub fn picture_extension(picture: Picture, source_name: str) -> str {
+    if picture.format != "light" || is_jpeg(source_name) { return "jpg" }
+    "webp"
+}
+
+fn fraction(n: u64) -> str {
+    if n >= WHOLE { return "1" }
+    let digits = "${n + WHOLE}"
+    "0.${digits[1..5]}"
+}
+
+/// Crops in proportion (so camera rotation is already applied), then resizes.
+pub fn picture_filter(picture: Picture, source_name: str) -> str {
+    let (width, height) = target_size(picture.format)
+    let jpeg = picture_extension(picture, source_name) == "jpg"
+    let filter = ""
+    if width != 0 {
+        filter = "crop=iw*${fraction(picture.w)}:ih*${fraction(picture.h)}:iw*${fraction(picture.x)}:ih*${fraction(picture.y)},scale=$width:$height,setsar=1,"
+    }
+    if !jpeg { return "${filter}format=rgba" }
+    // JPEG has no transparency: put the picture on white instead of black.
+    if !is_jpeg(source_name) {
+        filter = "${filter}format=rgba,split[a][b];[a]drawbox=c=white:t=fill:replace=1[bg];[bg][b]overlay=format=auto,"
+    }
+    "${filter}format=yuvj420p"
+}
+
+pub fn picture_args(input: str, picture: Picture, output: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    for a in ["-nostdin", "-v", "error", "-y", "-i"] { args.push(a.clone()) }
+    args.push(input.clone())
+    args.push("-vf")
+    args.push(picture_filter(picture, file_name(input)))
+    // Camera data such as the GPS position is not copied.
+    for a in ["-frames:v", "1", "-update", "1", "-map_metadata", "-1"] { args.push(a.clone()) }
+    if picture_extension(picture, file_name(input)) == "jpg" {
+        // ffmpeg's JPEG scale runs from 2 (best) to 31.
+        args.push("-q:v")
+        args.push("${2 + (95 - picture.quality) / 4}")
+    } else {
+        for a in ["-c:v", "libwebp", "-quality"] { args.push(a.clone()) }
+        args.push("${picture.quality}")
+    }
+    args.push(output.clone())
+    args
+}
+
+pub fn picture_suffix(format: str) -> str {
+    if format == "linkedin" { return " (LinkedIn)" }
+    if format == "youtube" { return " (YouTube)" }
+    if format == "avatar" { return " (avatar)" }
+    ""
+}
+
+/// The n-th name tried (n starts at 1). Nothing is overwritten.
+pub fn numbered_name(stem: str, extension: str, n: u64) -> str {
+    if n == 1 { return "$stem.$extension" }
+    "$stem ($n).$extension"
+}
+
+/// Constant rate, 44.1 kHz, ID3v2.3: what old radios read. The owner picks 192 kbps (less loss when
+/// the source is already 128 kbps AAC) or 128 kbps (the safest for very old radios).
+pub fn mp3_args(input: str, tag: str, output: str, progress: str, rate: u64) -> Vec<str> {
+    let args = Vec.new<str>()
+    for a in ["-nostdin", "-nostats", "-progress"] { args.push(a.clone()) }
+    args.push(progress.clone())
+    for a in ["-v", "error", "-y", "-i"] { args.push(a.clone()) }
+    args.push(input.clone())
+    for a in ["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a"] { args.push(a.clone()) }
+    args.push("${rate}k")
+    for a in ["-ar", "44100", "-id3v2_version", "3", "-metadata"] { args.push(a.clone()) }
+    args.push("comment=$tag")
+    args.push(output.clone())
+    args
+}
+
+pub fn has_audio(json: str) -> bool {
+    if parse_probe(json) is .Some(info) { !info.audio.is_empty() } else { false }
+}
+
+/// Length of the first audio stream; 0 when the file does not say.
+fn stream_seconds(json: str) -> f64 {
+    let bytes = std.bytes.of_str(json)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let found: f64 = 0.0
+        if root.get_field("streams")? is .Some(list) {
+            let streams = list
+            loop () {
+                let .Some(stream) = streams.next_elem()? else { break }
+                if stream.get_field("codec_type")? is .Some(kind) {
+                    if kind.as_str()? == "audio" {
+                        if stream.get_field("duration")? is .Some(d) { found = std.num.parse_f64(d.as_str()?)? }
+                        break
+                    }
+                }
+                continue()
+            }
+        }
+        found
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => 0.0
+    }
+}
+
+/// Why the new MP3 is rejected; empty when it may go on to the full decode.
+pub fn mp3_problem(source_json: str, new_json: str) -> str {
+    let .Some(source) = parse_probe(source_json) else { return "the source could not be read" }
+    let .Some(new) = parse_probe(new_json) else { return "the new file could not be read" }
+    if !same(new.audio, "mp3") { return "the new file is not an MP3" }
+    // The sound may end before the picture does, so the audio stream is what counts.
+    let seconds = stream_seconds(source_json)
+    let expected = if seconds > 0.0 { seconds } else { source.duration }
+    let diff = new.duration - expected
+    if diff < -2.0 || diff > 2.0 { return "the duration differs from the source" }
+    ""
+}
+
+/// True when `data` holds `needle`; used to find a song's source tag in its header.
+pub fn holds(data: [u8], needle: str) -> bool {
+    let wanted = std.bytes.of_str(needle)
+    let n = wanted.len()
+    if n == 0 || data.len() < n { return false }
+    for i in 0..data.len() - n + 1 {
+        let j: u64 = 0
+        while j < n && data[i + j] == wanted[j] { j += 1 }
+        if j == n { return true }
+    }
+    false
+}
+
+/// The address of a local file. The built page needs a real one: it does not start at about:blank.
+pub fn file_url(path: str) -> str {
+    let safe = path.replace("%", "%25").replace("#", "%23").replace("?", "%3F").replace(" ", "%20").replace("\\", "/")
+    "file:///$safe"
+}

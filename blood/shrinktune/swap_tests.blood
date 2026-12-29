@@ -1,0 +1,125 @@
+namespace shrinktune
+
+// Real files in a temporary folder; the Recycle Bin is a closure, so nothing is recycled.
+
+priv fn setup(dir: str, old: str, new: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let original = "$dir\\clip ção.mp4"
+    std.sys.write_text(original, old)?
+    std.sys.write_text("$dir\\clip ção.tmp.mp4", new)?
+    original
+}
+
+priv fn files(dir: str) -> SwapFiles {
+    SwapFiles {
+        original: "$dir\\clip ção.mp4",
+        name: "clip ção.mp4",
+        temp: "$dir\\clip ção.tmp.mp4",
+        processed: "$dir\\p.txt",
+    }
+}
+
+priv fn remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "swaps when the bin takes the original" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let original = setup(dir, "0123456789", "new")?
+        let r = swap(files(dir), .None, { p: str => remove(p) })?
+        assert r is .Swapped
+        assert std.sys.Fs.read_text(original)? == "new"
+    }
+}
+
+test "a new file that is not smaller keeps the original and is remembered" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let original = setup(dir, "abc", "abc")?
+        let r = swap(files(dir), .None, { _p: str => false })?
+        assert r is .Kept { .. }
+        assert std.sys.Fs.read_text(original)? == "abc"
+        assert !std.sys.Fs.exists("$dir\\clip ção.tmp.mp4")?
+        assert read_processed("$dir\\p.txt")?.contains("clip ção.mp4")
+    }
+}
+
+test "a blocked bin keeps both files under a free name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let original = setup(dir, "0123456789", "new")?
+        std.sys.write_text("$dir\\clip ção.converted.mp4", "earlier")?
+        let r = swap(files(dir), .Some("no bin"), { p: str => remove(p) })?
+        assert r is .Kept { .. }
+        assert std.sys.Fs.read_text(original)? == "0123456789"
+        assert std.sys.Fs.read_text("$dir\\clip ção.converted.mp4")? == "earlier"
+        assert std.sys.Fs.read_text("$dir\\clip ção.converted (2).mp4")? == "new"
+    }
+}
+
+test "a failed recycle keeps both files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let original = setup(dir, "0123456789", "new")?
+        let r = swap(files(dir), .None, { _p: str => false })?
+        assert r is .Failed { .. }
+        assert std.sys.Fs.read_text(original)? == "0123456789"
+        assert std.sys.Fs.read_text("$dir\\clip ção.converted.mp4")? == "new"
+    }
+}
+
+test "a recycle that reports success but leaves the original never overwrites it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let original = setup(dir, "0123456789", "new")?
+        let r = swap(files(dir), .None, { _p: str => true })?
+        assert r is .Failed { .. }
+        assert std.sys.Fs.read_text(original)? == "0123456789"
+        assert std.sys.Fs.read_text("$dir\\clip ção.converted.mp4")? == "new"
+    }
+}
+
+test "a rename that fails after recycling keeps the new file and names it" {
+    provide { std.sys.Host, Win, Lock } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let _ = setup(dir, "0123456789", "new")?
+        let held = hold("$dir\\clip ção.tmp.mp4")
+        let r = swap(files(dir), .None, { p: str => remove(p) })?
+        release(held)
+        let .Failed { why } = r else { assert false }
+        assert why.ends_with("clip ção.tmp.mp4'")
+        assert std.sys.Fs.read_text("$dir\\clip ção.tmp.mp4")? == "new"
+    }
+}
+
+test "the disk decides: an original that is gone is replaced even if recycle reports failure" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let original = setup(dir, "0123456789", "new")?
+        let r = swap(files(dir), .None, { p: str =>
+            let _ = remove(p)
+            false
+        })?
+        assert r is .Swapped
+        assert std.sys.Fs.read_text(original)? == "new"
+    }
+}

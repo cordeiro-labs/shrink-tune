@@ -1,0 +1,173 @@
+namespace shrinktune
+
+// Pure rules. Nothing here touches Windows, so every safety decision is testable.
+
+pub const MARKER: str = "CONVERTIDO_LEVE"
+pub const DEFAULT_CRF: u64 = 23
+
+pub struct Config {
+    folder: str,
+    crf: u64,
+}
+
+pub struct VideoInfo {
+    duration: f64,
+    video: str,
+    audio: str,
+    comment: str,
+}
+
+/// Lowercases ASCII only: enough for extensions, codec names and the marker.
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(s)
+    for b in raw {
+        let v: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(v)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn same(a: str, b: str) -> bool {
+    lower(a) == lower(b)
+}
+
+pub fn parse_config(text: str) -> Config {
+    let body = text.replace("\u{FEFF}", "")
+    let folder = ""
+    let crf = DEFAULT_CRF
+    for raw in body.lines() {
+        let line = raw.trim()
+        if line.starts_with("#") { continue }
+        let at = try { line.find("=")? } catch { NotFound => 0 }
+        if at == 0 { continue }
+        let key = lower(line[0..at].trim())
+        let value = line[at + 1..line.len()].trim()
+        if key == "pastavideos" {
+            folder = value.clone()
+        } else if key == "crf" {
+            crf = try { std.num.parse_u64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => DEFAULT_CRF }
+        }
+    }
+    Config { folder, crf }
+}
+
+pub fn config_text(folder: str) -> str {
+    "PastaVideos=$folder\r\nCRF=23\r\n"
+}
+
+/// A file that may be converted, judged by its name alone.
+pub fn is_candidate_name(name: str, processed: [str]) -> bool {
+    let low = lower(name)
+    if !low.ends_with(".mp4") || low.ends_with(".tmp.mp4") { return false }
+    for done in processed {
+        if lower(done) == low { return false }
+    }
+    true
+}
+
+pub fn base_name(name: str) -> str {
+    name[0..name.len() - 4].clone()
+}
+
+pub fn parse_probe(json: str) -> Option<VideoInfo> {
+    let bytes = std.bytes.of_str(json)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let format = root.field("format")?
+        let duration = std.num.parse_f64(format.field("duration")?.as_str()?)?
+        let comment = ""
+        if format.get_field("tags")? is .Some(tags) {
+            for key in ["comment", "COMMENT", "Comment"] {
+                if tags.get_field(key)? is .Some(c) { comment = c.as_str()? }
+            }
+        }
+        let video = ""
+        let audio = ""
+        if root.get_field("streams")? is .Some(found) {
+            let streams = found
+            loop () {
+                let .Some(stream) = streams.next_elem()? else { break }
+                let kind = stream.get_field("codec_type")?
+                let codec = stream.get_field("codec_name")?
+                if kind is .Some(k) {
+                    if codec is .Some(n) {
+                        if k.as_str()? == "video" && video.is_empty() { video = n.as_str()? }
+                        if k.as_str()? == "audio" && audio.is_empty() { audio = n.as_str()? }
+                    }
+                }
+                continue()
+            }
+        }
+        Option.Some(VideoInfo { duration, video, audio, comment })
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => Option.None
+    }
+}
+
+pub fn encode_args(input: str, audio: str, output: str, crf: u64) -> Vec<str> {
+    let args = Vec.new<str>()
+    for a in ["-y", "-v", "error", "-stats", "-i"] { args.push(a.clone()) }
+    args.push(input.clone())
+    for a in ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf"] {
+        args.push(a.clone())
+    }
+    args.push("$crf")
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    if audio.is_empty() {
+        args.push("-an")
+    } else if same(audio, "aac") {
+        args.push("-c:a")
+        args.push("copy")
+    } else {
+        for a in ["-c:a", "aac", "-b:a", "192k"] { args.push(a.clone()) }
+    }
+    for a in ["-movflags", "+faststart", "-metadata"] { args.push(a.clone()) }
+    args.push("comment=$MARKER")
+    args.push(output.clone())
+    args
+}
+
+/// Name of the n-th converted file kept beside an original (n starts at 1).
+pub fn converted_name(base: str, n: u64) -> str {
+    if n == 1 { return "$base.converted.mp4" }
+    "$base.converted ($n).mp4"
+}
+
+/// Durations within one second of each other.
+pub fn same_length(a: f64, b: f64) -> bool {
+    let diff = a - b
+    diff >= -1.0 && diff <= 1.0
+}
+
+/// Why the new file is rejected, or `.None` when it may go on to the full decode.
+pub fn rejection(source: VideoInfo, new: VideoInfo) -> Option<str> {
+    if !same(new.video, "h264") { return .Some("the new video is not H.264") }
+    content_problem(source, new)
+}
+
+/// Everything but the video codec: marker, audio and length.
+pub fn content_problem(source: VideoInfo, new: VideoInfo) -> Option<str> {
+    if !same(new.comment, MARKER) { return .Some("the converted marker was not written") }
+    if !source.audio.is_empty() && new.audio.is_empty() { return .Some("the audio is missing in the new file") }
+    if !same_length(source.duration, new.duration) { return .Some("the duration differs from the source") }
+    .None
+}
+
+/// Strictly smaller than the bin; an unknown capacity never fits.
+pub fn fits_bin(len: u64, max_mb: u64) -> bool {
+    max_mb > 0 && len < max_mb * 1048576
+}
+
+/// `C:\v\` and `C:\v` name the same folder.
+pub fn without_trailing_slash(path: str) -> str {
+    if path.len() > 3 && path.ends_with("\\") { return path[0..path.len() - 1].clone() }
+    path.clone()
+}
+
+/// `12.3` for a byte count, in MB with one decimal.
+pub fn mb(bytes: u64) -> str {
+    let tenths = (bytes * 10 + 524288) / 1048576
+    "${tenths / 10}.${tenths % 10}"
+}

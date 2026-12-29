@@ -1,0 +1,2 @@
+anybody-var.woff2: Anybody by Tyler Finck (ETC), SIL Open Font License 1.1.
+https://github.com/Etcetera-Type-Co/Anybody

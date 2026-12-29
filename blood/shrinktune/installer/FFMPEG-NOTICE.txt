@@ -1,0 +1,26 @@
+FFmpeg third-party notice for ShrinkTune
+========================================
+
+ShrinkTune bundles unmodified FFmpeg binaries for Windows:
+
+  ffmpeg.exe
+  ffprobe.exe
+
+Build: FFmpeg 9.1 essentials build by Gyan Doshi (https://www.gyan.dev/ffmpeg/builds/)
+Source build: https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip
+
+This build is configured with --enable-gpl --enable-version3 and is therefore
+licensed under the GNU General Public License, version 3 (GPLv3). The full
+license text is in licenses\FFMPEG-LICENSE.txt. Build notes from the FFmpeg
+project are in licenses\FFMPEG-README.txt.
+
+Corresponding source code:
+  FFmpeg source releases: https://ffmpeg.org/download.html
+  FFmpeg 9.1 source: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+  Windows build scripts and patches: https://www.gyan.dev/ffmpeg/builds/
+
+ShrinkTune runs ffmpeg.exe and ffprobe.exe as separate programs. The
+ShrinkTune executable itself is not linked against FFmpeg libraries.
+
+ShrinkTune also bundles the Anybody font (SIL Open Font License 1.1, see
+licenses\Anybody-OFL.txt) and the Microsoft Edge WebView2 Loader DLL.

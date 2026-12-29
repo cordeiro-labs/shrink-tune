@@ -1,0 +1,8 @@
+# Configuração do Conversor de Vídeos
+# Linhas começando com # são comentários. Formato: Chave=Valor
+
+# Pasta cujos .mp4 serão convertidos (aceita variáveis como %USERPROFILE%)
+PastaVideos=%USERPROFILE%\Videos
+
+# Qualidade do H.264: menor = mais qualidade e arquivo maior (faixa útil: 20 a 26)
+CRF=23

@@ -1,0 +1,186 @@
+namespace shrinktune
+
+// Pure rules of the desktop window's conversion. Nothing here touches Windows.
+
+/// One command line for CreateProcessW, quoted so each argument arrives unchanged.
+pub fn command_line(program: str, args: [str]) -> str {
+    let line = "\"$program\""
+    for arg in args {
+        line.push(" \"")
+        let slashes: u64 = 0
+        for c in arg.chars() {
+            if c == 92 {
+                slashes += 1
+            } else {
+                // Backslashes are literal unless a quote follows them.
+                if c == 34 { for _ in 0..slashes + 1 { line.push("\\") } }
+                slashes = 0
+            }
+            std.text.push_char(mut line, std.text.Char(c))
+        }
+        for _ in 0..slashes { line.push("\\") }
+        line.push("\"")
+    }
+    line
+}
+
+pub fn probe_args(path: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    for a in ["-v", "error", "-print_format", "json", "-show_format", "-show_streams"] { args.push(a.clone()) }
+    args.push(path.clone())
+    args
+}
+
+/// A full decode: any message at all rejects the file.
+pub fn decode_args(path: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    for a in ["-nostdin", "-v", "error", "-xerror", "-i"] { args.push(a.clone()) }
+    args.push(path.clone())
+    for a in ["-f", "null", "-"] { args.push(a.clone()) }
+    args
+}
+
+/// The converter's arguments, with AV1 on the NVIDIA encoder instead when asked.
+/// Levels: 0 light, 1 medium, 2 strong. Each pair of AV1 quality and H.264 CRF scored
+/// about the same in the 2026-12-28 measurement; light is what the converter always used.
+fn av1_quality(level: u64) -> str { if level == 0 { "36" } else if level == 1 { "42" } else { "48" } }
+fn h264_crf(level: u64) -> u64 { if level == 0 { DEFAULT_CRF } else if level == 1 { 26 } else { 29 } }
+
+fn codec_args(input: str, audio: str, output: str, av1: bool, level: u64) -> Vec<str> {
+    let args = Vec.new<str>()
+    let drop: u64 = 0
+    for a in encode_args(input, audio, output, h264_crf(level)) {
+        if drop > 0 {
+            drop -= 1
+        } else if av1 && a == "-c:v" {
+            // Skips the encoder, preset and CRF that follow.
+            drop = 5
+            for b in ["-c:v", "av1_nvenc", "-preset", "p6", "-rc", "vbr", "-cq"] {
+                args.push(b.clone())
+            }
+            args.push(av1_quality(level))
+            args.push("-b:v")
+            args.push("0")
+        } else {
+            args.push(a.clone())
+        }
+    }
+    args
+}
+
+/// The encode command: the converter's arguments, plus a progress file.
+pub fn window_encode_args(input: str, source_json: str, output: str, progress: str, av1: bool, level: u64) -> Vec<str> {
+    let args = Vec.new<str>()
+    for a in ["-nostdin", "-nostats", "-progress"] { args.push(a.clone()) }
+    args.push(progress.clone())
+    let audio = if parse_probe(source_json) is .Some(info) { info.audio.clone() } else { "" }
+    for a in codec_args(input, audio, output, av1, level) {
+        if a != "-stats" { args.push(a.clone()) }
+    }
+    args
+}
+
+@derive(Copy, Eq)
+pub enum Source { Unreadable, Marked, Ready }
+
+pub fn source_verdict(json: str) -> Source {
+    match parse_probe(json) {
+        .None => Source.Unreadable,
+        .Some(info) => if info.video.is_empty() {
+            Source.Unreadable
+        } else if same(info.comment, MARKER) {
+            Source.Marked
+        } else {
+            Source.Ready
+        },
+    }
+}
+
+/// Why the new file is rejected; empty when it may go on to the full decode.
+pub fn result_problem(source_json: str, new_json: str, av1: bool) -> str {
+    let .Some(source) = parse_probe(source_json) else { return "the source could not be read" }
+    let .Some(new) = parse_probe(new_json) else { return "the new file could not be read" }
+    if !same(new.video, if av1 { "av1" } else { "h264" }) { return "the new video has the wrong format" }
+    match content_problem(source, new) {
+        .Some(reason) => reason.clone(),
+        .None => "",
+    }
+}
+
+/// How far ffmpeg is, 0 to 99, from its progress file and the source length.
+pub fn percent(progress: str, source_json: str) -> u64 {
+    let .Some(info) = parse_probe(source_json) else { return 0 }
+    let done: u64 = 0
+    for line in progress.lines() {
+        if line.starts_with("out_time_us=") {
+            done = try { std.num.parse_u64(line[12..line.len()].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => done }
+        }
+    }
+    let total = info.duration * 1000000.0
+    if total <= 0.0 { return 0 }
+    let ratio = done.to_f64() * 100.0 / total
+    if ratio >= 99.0 { return 99 }
+    ratio.to_u64()
+}
+
+/// The n-th name tried in the output folder (n starts at 1). Nothing is overwritten.
+pub fn output_name(stem: str, n: u64) -> str {
+    if n == 1 { return "$stem.mp4" }
+    "$stem ($n).mp4"
+}
+
+/// Videos longer than this are sampled before the full conversion.
+const SAMPLE_ABOVE: f64 = 120.0
+pub const SAMPLES: u64 = 3
+const SAMPLE_SECONDS: u64 = 8
+
+/// The source length when it is worth sampling first, else 0.
+pub fn sampled_duration(source_json: str) -> f64 {
+    let .Some(info) = parse_probe(source_json) else { return 0.0 }
+    if info.duration > SAMPLE_ABOVE { info.duration } else { 0.0 }
+}
+
+/// Encodes a few seconds of sample `i` (0, 1, 2), taken at 20%, 50% and 80%.
+pub fn sample_args(input: str, source_json: str, i: u64, output: str, av1: bool, level: u64) -> Vec<str> {
+    let start = (sampled_duration(source_json) * (i * 3 + 2).to_f64() / 10.0).to_u64()
+    let audio = if parse_probe(source_json) is .Some(info) { info.audio.clone() } else { "" }
+    let args = Vec.new<str>()
+    args.push("-nostdin")
+    for a in codec_args(input, audio, output, av1, level) {
+        if a == "-stats" { continue }
+        if a == "-i" {
+            args.push("-ss")
+            args.push("$start")
+            args.push("-t")
+            args.push("$SAMPLE_SECONDS")
+        }
+        args.push(a.clone())
+    }
+    args
+}
+
+/// True when the samples predict a file that is not smaller than the source.
+pub fn not_worth(sample_bytes: u64, source_json: str, source_bytes: u64) -> bool {
+    let duration = sampled_duration(source_json)
+    if duration <= 0.0 || sample_bytes == 0 || source_bytes == 0 { return false }
+    let predicted = sample_bytes.to_f64() * duration / (SAMPLES * SAMPLE_SECONDS).to_f64()
+    predicted >= source_bytes.to_f64()
+}
+
+/// The last part of a Windows path.
+pub fn file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == 92 { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+/// What happens to a source once its converted file is saved. Empty when the
+/// user did not ask for the Recycle Bin, "recycled", or why the source was kept.
+pub fn dispose(path: str, wanted: bool, unchanged: bool, blocker: Option<str>, recycle: str -> bool) -> str {
+    if !wanted { return "" }
+    if !unchanged { return "it changed while converting" }
+    if blocker is .Some(reason) { return reason.clone() }
+    if recycle(path) { "recycled" } else { "it could not be moved" }
+}

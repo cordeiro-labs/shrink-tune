@@ -1,0 +1,76 @@
+namespace shrinktune
+
+priv fn info(duration: f64, video: str, audio: str, comment: str) -> VideoInfo {
+    VideoInfo { duration, video: video.clone(), audio: audio.clone(), comment: comment.clone() }
+}
+
+test "config reads keys, BOM and CRLF" {
+    let c = parse_config("\u{FEFF}# x\r\n pastavideos = C:\\v a\\ção \r\nCRF=28\r\n")
+    assert c.folder == "C:\\v a\\ção"
+    assert c.crf == 28
+}
+
+test "config falls back to CRF 23" {
+    assert parse_config("PastaVideos=C:\\v\nCRF=abc").crf == 23
+    assert parse_config("").folder == ""
+}
+
+test "only unprocessed mp4 files are candidates" {
+    let done: [str; 1] = ["Old.mp4"]
+    assert is_candidate_name("a b.MP4", done)
+    assert !is_candidate_name("old.mp4", done)
+    assert !is_candidate_name("a.tmp.mp4", done)
+    assert !is_candidate_name("a.mkv", done)
+}
+
+test "probe reads duration, codecs and marker" {
+    let json = r#"{"streams":[{"codec_type":"audio","codec_name":"aac"},{"codec_type":"video","codec_name":"h264"}],"format":{"duration":"2.5","tags":{"comment":"CONVERTIDO_LEVE"}}}"#
+    let .Some(i) = parse_probe(json) else { assert false }
+    assert i.video == "h264" && i.audio == "aac" && i.comment == MARKER && i.duration == 2.5
+    assert parse_probe("{}").is_none()
+    assert parse_probe("not json").is_none()
+}
+
+test "each failed check rejects the new file" {
+    let source = info(10.0, "h264", "aac", "")
+    assert rejection(source, info(10.5, "h264", "aac", MARKER)).is_none()
+    assert rejection(source, info(10.0, "vp9", "aac", MARKER)).is_some()
+    assert rejection(source, info(10.0, "h264", "aac", "")).is_some()
+    assert rejection(source, info(10.0, "h264", "", MARKER)).is_some()
+    assert rejection(source, info(11.5, "h264", "aac", MARKER)).is_some()
+    assert rejection(source, info(8.5, "h264", "aac", MARKER)).is_some()
+    let nan = try { std.num.parse_f64("nan")? } catch { std.Malformed { .. } => 99.0 }
+    assert rejection(source, info(nan, "h264", "aac", MARKER)).is_some()
+}
+
+test "audio is copied, re-encoded or dropped" {
+    assert encode_args("i", "aac", "o", 23).contains("copy")
+    assert encode_args("i", "mp3", "o", 23).contains("192k")
+    assert encode_args("i", "", "o", 23).contains("-an")
+}
+
+test "a trailing slash is dropped, a drive root is not" {
+    assert without_trailing_slash("C:\\v\\") == "C:\\v"
+    assert without_trailing_slash("C:\\") == "C:\\"
+}
+
+test "a file only fits a bin with known and larger capacity" {
+    assert fits_bin(1048575, 1)
+    assert !fits_bin(1048576, 1)
+    assert !fits_bin(1, 0)
+    assert mb(1572864) == "1.5"
+}
+
+test "the written config reads back, equals signs included" {
+    let c = parse_config(config_text("D:\\a=b"))
+    assert c.folder == "D:\\a=b" && c.crf == 23
+}
+
+test "probe accepts no audio, no tags and any case of the comment key" {
+    let bare = r#"{"streams":[{"codec_type":"video","codec_name":"h264"}],"format":{"duration":"1.0"}}"#
+    let .Some(i) = parse_probe(bare) else { assert false }
+    assert i.audio == "" && i.comment == ""
+    let upper = r#"{"streams":[],"format":{"duration":"1.0","tags":{"COMMENT":"CONVERTIDO_LEVE"}}}"#
+    let .Some(u) = parse_probe(upper) else { assert false }
+    assert u.comment == MARKER
+}

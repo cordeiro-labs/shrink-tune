@@ -1,0 +1,18 @@
+Package {
+    name: "shrinktune"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: [
+            "GetDriveTypeW", "GetVolumeNameForVolumeMountPointW", "GetModuleFileNameW",
+            "ExpandEnvironmentStringsW", "SetConsoleOutputCP", "GetStdHandle",
+            "ReadConsoleW", "LocalAlloc", "LocalFree", "RegGetValueW", "SHFileOperationW", "ShellExecuteW", "GetFileAttributesW", "CreateFileW", "CloseHandle", "ReadFile", "NormalizeString", "LCMapStringEx", "BCryptHash",
+            "CoInitializeEx", "CoCreateInstance", "GetFileAttributesExW", "RegisterClassExW", "CreateWindowExW", "DefWindowProcW", "PostQuitMessage",
+            "GetMessageW", "TranslateMessage", "DispatchMessageW", "GetClientRect", "LoadCursorW", "LoadImageW",
+            "SetProcessDpiAwarenessContext", "GetDpiForSystem", "SetWindowLongPtrW", "GetWindowLongPtrW",
+            "CoTaskMemFree", "SetTimer", "CreateProcessW", "GetExitCodeProcess", "TerminateProcess",
+            "WaitForSingleObject", "MoveFileW", "CreateDirectoryW", "GetCurrentProcessId", "FreeConsole", "CreateCoreWebView2EnvironmentWithOptions", "@indirect", "shrinktune_*"
+        ]
+        windows: Link { libs: ["kernel32", "advapi32", "shell32", "normaliz", "bcrypt", "ole32", "user32", "WebView2Loader.dll"], lib_dirs: ["vendor"] }
+    }
+}

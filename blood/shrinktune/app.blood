@@ -1,0 +1,297 @@
+namespace shrinktune
+
+struct Ran {
+    ok: bool,
+    out: str,
+    err: str,
+}
+
+fn run_tool(program: str, args: Vec<str>, show_errors: bool) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if show_errors { cmd.stderr = std.sys.Stream.Inherit }
+    try {
+        let done = std.sys.Process.run(cmd)?
+        Ran { ok: true, out: done.stdout.clone(), err: done.stderr.clone() }
+    } catch {
+        std.sys.Nonzero { .. } => Ran { ok: false, out: "", err: "" },
+        std.sys.IoError { .. } => Ran { ok: false, out: "", err: "" },
+    }
+}
+
+fn words(list: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for w in list { out.push(w.clone()) }
+    out
+}
+
+fn probe(path: str) -> Option<VideoInfo> needs { std.sys.Process } {
+    let args: [str; 6] = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]
+    let all = words(args)
+    all.push(path.clone())
+    let ran = run_tool("ffprobe", all, false)
+    if !ran.ok { return .None }
+    parse_probe(ran.out)
+}
+
+/// The whole file must decode with no message at all.
+fn decodes(path: str) -> bool needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    for a in ["-v", "error", "-xerror", "-i"] { args.push(a.clone()) }
+    args.push(path.clone())
+    for a in ["-f", "null", "-"] { args.push(a.clone()) }
+    let ran = run_tool("ffmpeg", args, false)
+    ran.ok && ran.out.trim().is_empty() && ran.err.trim().is_empty()
+}
+
+struct Video {
+    path: str,
+    name: str,
+    len: u64,
+}
+
+struct Scan {
+    pending: Vec<Video>,
+    /// Originals left out because their converted copy is beside them.
+    skipped: Vec<str>,
+}
+
+/// The converted copy kept beside an original, if one is still there. An original
+/// that cannot be recycled would otherwise be converted again on every run.
+fn converted_copy(folder: str, name: str, duration: f64) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let base = base_name(name)
+    let number: u64 = 1
+    loop () {
+        let copy = converted_name(base, number)
+        let path = "$folder\\$copy"
+        if !std.sys.Fs.exists(path)? { break .None }
+        if probe(path) is .Some(info) {
+            if same(info.comment, MARKER) && same_length(info.duration, duration) { break .Some(copy) }
+        }
+        number = number + 1
+        continue()
+    }
+}
+
+fn scan(folder: str, processed: str) -> Scan needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let done = read_processed(processed)?
+    let names = Vec.new<str>()
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind == std.sys.FileKind.File && is_candidate_name(entry.name, done.view_of()) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort_by { (a: str, b: str) -> Ordering => lower(a).cmp(lower(b)) }
+    let found = Vec.new<Video>()
+    let skipped = Vec.new<str>()
+    for name in names {
+        let path = "$folder\\$name"
+        if probe(path) is .Some(info) {
+            if same(info.comment, MARKER) { continue }
+            if converted_copy(folder, name, info.duration)? is .Some(copy) {
+                skipped.push("Skipped: '$name' already has a converted copy, '$copy'.")
+                continue
+            }
+        }
+        let len = std.sys.Fs.stat(path)?.len
+        found.push(Video { path, name: name.clone(), len })
+    }
+    Scan { pending: found, skipped }
+}
+
+fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\r\n")?
+}
+
+fn log(file: str, message: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let now = std.time.local(std.sys.Clock.wall())?
+    let line = "${std.time.format_civil(now, "%Y-%m-%d %H:%M:%S")}  $message"
+    say(line)?
+    let text = if std.sys.Fs.exists(file)? { std.sys.Fs.read_text(file)? } else { "" }
+    text.push("$line\r\n")
+    std.sys.write_text(file, text)?
+}
+
+fn ask_folder(config_path: str) -> bool needs { Win, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    say("No config.txt found. Which folder has the videos?")?
+    say("The file will be saved at: $config_path")?
+    loop () {
+        std.sys.Stdio.write_out("Video folder: ")?
+        let .Some(line) = read_line()? else { break false }
+        let folder = expand_variables(line.trim().replace("\"", "").trim())
+        if folder.is_empty() {
+            say("Please type a folder path.")?
+            continue()
+        }
+        if !std.sys.Fs.exists(folder)? {
+            say("Folder not found: $folder")?
+            continue()
+        }
+        std.sys.write_text(config_path, config_text(without_trailing_slash(folder)))?
+        say("Saved: $config_path")?
+        break true
+    }
+}
+
+@derive(Copy)
+enum Done {
+    Converted { freed: u64 },
+    Kept,
+    Failed,
+}
+
+/// Best effort: a leftover temporary file is never taken for a video.
+fn discard(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn convert(video: Video, crf: u64, processed: str, log_file: str) -> Done needs { Win, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let temp = "${base_name(video.path)}.tmp.mp4"
+    let _ = discard(temp)
+
+    let .Some(source) = probe(video.path) else {
+        log(log_file, "  FAILED: could not read the original file. Skipping.")?
+        return .Failed
+    }
+    if source.video.is_empty() {
+        log(log_file, "  FAILED: could not read the original file. Skipping.")?
+        return .Failed
+    }
+
+    let encode = run_tool("ffmpeg", encode_args(video.path, source.audio, temp, crf), true)
+    if !encode.ok || !std.sys.Fs.exists(temp)? {
+        log(log_file, "  FAILED: conversion failed. Original kept.")?
+        let _ = discard(temp)
+        return .Failed
+    }
+
+    let new = probe(temp)
+    let reason = match new {
+        .None => "could not open the new file",
+        .Some(info) => match rejection(source, info) {
+            .Some(why) => why,
+            .None => if decodes(temp) { "" } else { "errors while decoding the new file from start to end" },
+        },
+    }
+    if !reason.is_empty() {
+        log(log_file, "  REJECTED: $reason. Original kept.")?
+        let _ = discard(temp)
+        return .Failed
+    }
+
+    let new_len = std.sys.Fs.stat(temp)?.len
+    // Read the size again: the scan may be hours old in a long batch.
+    let old_len = std.sys.Fs.stat(video.path)?.len
+    let blocker = bin_blocker(video.path, old_len)
+    let files = SwapFiles { original: video.path.clone(), name: video.name.clone(), temp: temp.clone(), processed: processed.clone() }
+    let result = swap(files, blocker, { p: str =>
+        try { recycle(p)? } catch { std.sys.IoError { .. } => false }
+    })?
+    match result {
+        .Swapped => {
+            log(log_file, "  OK: ${mb(old_len)} MB -> ${mb(new_len)} MB. Original in the Recycle Bin.")?
+            Done.Converted { freed: old_len - new_len }
+        },
+        .Kept { why } => {
+            log(log_file, "  KEPT: $why")?
+            Done.Kept
+        },
+        .Failed { why } => {
+            log(log_file, "  FAILED: $why")?
+            Done.Failed
+        },
+    }
+}
+
+fn convert_all() -> u8 needs { Win, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let version: [str; 1] = ["-version"]
+    if !run_tool("ffmpeg", words(version), false).ok || !run_tool("ffprobe", words(version), false).ok {
+        say("ffmpeg was not found. Install it with: winget install Gyan.FFmpeg")?
+        return 1
+    }
+
+    let here = exe_folder()
+    let config_path = "$here\\config.txt"
+    let processed = "$here\\processados.txt"
+    let log_file = "$here\\conversao.log"
+
+    if !std.sys.Fs.exists(config_path)? && !ask_folder(config_path)? {
+        say("No folder configured. Nothing was changed.")?
+        return 1
+    }
+    let config = parse_config(std.sys.Fs.read_text(config_path)?)
+    let folder = without_trailing_slash(expand_variables(config.folder))
+    if folder.is_empty() || !std.sys.Fs.exists(folder)? {
+        say("ERROR: video folder is invalid. Check 'PastaVideos' in: $config_path")?
+        say("Current value: '$folder'")?
+        return 1
+    }
+
+    let found = scan(folder, processed)?
+    for line in found.skipped { say(line)? }
+    let videos = std.mem.take(mut found.pending)
+    if videos.is_empty() {
+        say("No new videos to convert.")?
+        open_folder(folder)
+        return 0
+    }
+    say("")?
+    say("Folder: $folder")?
+    say("Videos to convert (${videos.len()}):")?
+    for v in videos { say("  - ${v.name}  (${mb(v.len)} MB)")? }
+    say("")?
+    say("Each original goes to the Recycle Bin only after the new file is tested and approved.")?
+    std.sys.Stdio.write_out("Press ENTER to start (or close this window to cancel): ")?
+    if read_line()?.is_none() { return 0 }
+    say("")?
+
+    let converted: u64 = 0
+    let kept: u64 = 0
+    let failed: u64 = 0
+    let freed: u64 = 0
+    for v in videos {
+        log(log_file, "Processing: ${v.name}")?
+        let done = try {
+            convert(v, config.crf, processed, log_file)?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                log(log_file, "  FAILED: file error. $path")?
+                Done.Failed
+            },
+            std.Malformed { .. } => {
+                log(log_file, "  FAILED: a file could not be read as text.")?
+                Done.Failed
+            },
+        }
+        match done {
+            .Converted { freed: bytes } => {
+                converted = converted + 1
+                freed = freed + bytes
+            },
+            .Kept => { kept = kept + 1 },
+            .Failed => { failed = failed + 1 },
+        }
+    }
+    log(log_file, "Summary: $converted converted, $kept kept, $failed failed. Space freed: ${mb(freed)} MB.")?
+    open_folder(folder)
+    0
+}
+
+pub fn main() -> u8 {
+    provide { Win, std.Unsafe, std.sys.Host } {
+        let _ = Win.set_output_cp(65001)
+        try {
+            convert_all()?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("ShrinkTune stopped on a file or text error.")
+                1
+            }
+        }
+    }
+}

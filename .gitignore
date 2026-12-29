@@ -1,0 +1,15 @@
+# Gerados pelo programa
+conversao.log
+processados.txt
+*.tmp.mp4
+
+# Configuracao local de cada computador
+config.txt
+
+# Build do .NET
+bin/
+obj/
+.vs/
+TestResults/
+*.user
+*.suo

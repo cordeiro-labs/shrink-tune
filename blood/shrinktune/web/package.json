@@ -1,0 +1,1 @@
+{"name": "shrinktune-window","private":true,"type": "module","scripts":{"build":"vite build"},"devDependencies":{"@sveltejs/adapter-static":"^4.0.2","@sveltejs/kit":"^3.7.0","@sveltejs/vite-plugin-svelte":"^7.4.0","svelte":"^5.63.0","vite":"^8.4.6"}}

@@ -1,0 +1,75 @@
+namespace shrinktune
+
+const SONG: str = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"mp3\"}],\"format\":{\"duration\":\"10.1\"}}"
+const CLIP: str = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\"},{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}],\"format\":{\"duration\":\"10.0\"}}"
+const MUTE: str = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\"}],\"format\":{\"duration\":\"10.0\"}}"
+
+test "a picture request is read, and a bad one refused" {
+    let .Some(p) = parse_picture("img:avatar:80:1000:2000:3000:4500") else {
+        assert(false)
+        return
+    }
+    assert(p.format == "avatar" && p.quality == 80 && p.x == 1000 && p.h == 4500)
+    for bad in ["img:avatar:80:1:2:3", "img:poster:80:0:0:1:1", "img:avatar:20:0:0:1:1", "img:avatar:80:0:0:0:1",
+        "img:avatar:80:9000:0:2000:1", "img:avatar:x:0:0:1:1", "mp3"] {
+        assert(parse_picture(bad) is .None)
+    }
+}
+
+test "a crop is proportional and resized to the chosen format" {
+    let .Some(p) = parse_picture("img:linkedin:95:0:2500:10000:2500") else {
+        assert(false)
+        return
+    }
+    assert(picture_filter(p, "a.jpg") == "crop=iw*1:ih*0.2500:iw*0.0000:ih*0.2500,scale=1584:396,setsar=1,format=yuvj420p")
+    assert(picture_filter(p, "a.png").starts_with("crop="))
+    assert(picture_extension(p, "a.png") == "jpg")
+}
+
+test "a lighter copy keeps transparency and drops camera data" {
+    let .Some(p) = parse_picture("img:light:80:0:0:10000:10000") else {
+        assert(false)
+        return
+    }
+    assert(picture_extension(p, "Logo.PNG") == "webp")
+    assert(picture_extension(p, "photo.JPEG") == "jpg")
+    assert(picture_filter(p, "logo.png") == "format=rgba")
+    assert(picture_filter(p, "photo.jpg") == "format=yuvj420p")
+    let args = picture_args("C:\\a\\photo.jpg", p, "o.tmp.jpg")
+    assert(args.contains("-map_metadata") && args.contains("5"))
+}
+
+test "names are numbered, never reused" {
+    assert(numbered_name("song", "mp3", 1) == "song.mp3")
+    assert(numbered_name("beach (avatar)", "jpg", 3) == "beach (avatar) (3).jpg")
+    assert(picture_suffix("youtube") == " (YouTube)" && picture_suffix("light") == "")
+}
+
+test "an MP3 passes only with audio of the same length" {
+    assert(has_audio(CLIP) && !has_audio(MUTE) && !has_audio(""))
+    assert(mp3_problem(CLIP, SONG) == "")
+    assert(mp3_problem(CLIP, CLIP) == "the new file is not an MP3")
+    assert(mp3_problem(CLIP, "") == "the new file could not be read")
+}
+
+test "the sound is measured, not the picture" {
+    let source = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"duration\":\"10.0\"},{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"duration\":\"5.0\"}],\"format\":{\"duration\":\"10.0\"}}"
+    let new = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"mp3\"}],\"format\":{\"duration\":\"5.1\"}}"
+    assert(mp3_problem(source, new) == "")
+    assert(mp3_problem(source, SONG) == "the duration differs from the source")
+}
+
+test "the radio MP3 uses the chosen rate" {
+    assert(mp3_args("i.mp4", "radio:abc", "o.tmp.mp3", "p.txt", 192).contains("192k"))
+    assert(mp3_args("i.mp4", "radio:abc", "o.tmp.mp3", "p.txt", 128).contains("128k"))
+}
+
+test "a tag is found inside a file header" {
+    let data = std.bytes.of_str("ID3....radio:abc....")
+    assert(holds(data.view_of(), "radio:abc"))
+    assert(!holds(data.view_of(), "radio:abd"))
+}
+
+test "the page is opened by its file address" {
+    assert(file_url("C:\\Users\\Ana Maria\\a#1 100%\\ui.html") == "file:///C:/Users/Ana%20Maria/a%231%20100%25/ui.html")
+}

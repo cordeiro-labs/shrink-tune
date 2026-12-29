@@ -1,0 +1,85 @@
+namespace shrinktune
+
+/// The paths of one swap. Named, so that they cannot be passed in the wrong order.
+pub struct SwapFiles {
+    original: str,
+    name: str,
+    temp: str,
+    processed: str,
+}
+
+pub enum Swap {
+    Swapped,
+    Kept { why: str },
+    Failed { why: str },
+}
+
+pub fn read_processed(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names = Vec.new<str>()
+    if !std.sys.Fs.exists(path)? { return names }
+    for line in std.sys.Fs.read_text(path)?.replace("\u{FEFF}", "").lines() {
+        if !line.is_empty() { names.push(line.clone()) }
+    }
+    names
+}
+
+fn remember(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names = read_processed(path)?
+    let text = ""
+    for old in names {
+        if same(old, name) { return }
+        text.push("$old\r\n")
+    }
+    text.push("$name\r\n")
+    std.sys.write_text(path, text)?
+}
+
+/// Moves the converted file next to the original as `name.converted.mp4`.
+fn keep_beside(original: str, temp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = base_name(original)
+    let target = converted_name(base, 1)
+    let number: u64 = 2
+    loop () {
+        if !std.sys.Fs.exists(target)? { break }
+        target = converted_name(base, number)
+        number = number + 1
+        continue()
+    }
+    try {
+        std.sys.Fs.rename(temp, target)?
+        target
+    } catch {
+        std.sys.IoError { .. } => temp.clone()
+    }
+}
+
+/// The only step that discards an original. `blocker` is why the bin cannot be
+/// used; `recycle` asks Windows, and the disk decides whether it worked.
+pub fn swap(
+    files: SwapFiles,
+    blocker: Option<str>,
+    recycle: str -> bool,
+) -> Swap needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let old_len = std.sys.Fs.stat(files.original)?.len
+    let new_len = std.sys.Fs.stat(files.temp)?.len
+    if new_len >= old_len {
+        std.sys.Fs.remove(files.temp)?
+        remember(files.processed, files.name)?
+        return .Kept { why: "the new file is not smaller (${mb(new_len)} MB vs ${mb(old_len)} MB)" }
+    }
+    if blocker is .Some(reason) {
+        let kept = keep_beside(files.original, files.temp)?
+        return .Kept { why: "$reason; the converted file is '$kept'" }
+    }
+    let _ = recycle(files.original)
+    if std.sys.Fs.exists(files.original)? {
+        let kept = keep_beside(files.original, files.temp)?
+        return .Failed { why: "could not move the original to the Recycle Bin; the converted file is '$kept'" }
+    }
+    try {
+        std.sys.Fs.rename(files.temp, files.original)?
+        Swap.Swapped
+    } catch {
+        std.sys.IoError { .. } => Swap.Failed { why: "could not rename; the new file is '${files.temp}'" }
+    }
+}

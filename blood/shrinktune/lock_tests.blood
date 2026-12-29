@@ -1,0 +1,32 @@
+namespace shrinktune
+
+// A real handle that lets others read the file but not delete or rename it.
+
+extern service Lock {
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+}
+
+fn hold(path: str) -> u64 needs { Lock } {
+    let name = wide(path)
+    Lock.create_file(name.view_of(), 0x80000000, 1, 0, 3, 0x80, 0)
+}
+
+fn release(handle: u64) needs { Lock } {
+    let _ = Lock.close_handle(handle)
+}
+
+test "the held file cannot be removed" {
+    provide { std.sys.Host, Win, Lock } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let path = "$dir\\held.bin"
+        std.sys.write_text(path, "x")?
+        let held = hold(path)
+        assert !discard(path)
+        assert std.sys.Fs.exists(path)?
+        release(held)
+        assert discard(path)
+    }
+}

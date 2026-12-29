@@ -1,0 +1,74 @@
+/* Soft lift buttons: the approved standard (Thiago, 28/12/2026). Copy this file and change only the colors.
+   Needs from the project: --surface, --text, --text-muted, --accent, --on-accent, --bg, --ease-out. Example: buttons.html */
+.btn {
+  --btn-bg: var(--surface);
+  --btn-fg: var(--text);
+  --btn-shade: rgb(20 20 40);
+  --btn-edge: rgb(20 20 40 / .1);
+  --btn-top: transparent;
+  /* Light from above, three layers, blur = 2y. Defined here so each button tints its own shadow. */
+  --elev-btn: 0 1px 2px color-mix(in srgb, var(--btn-shade) 30%, transparent),
+              0 2px 4px color-mix(in srgb, var(--btn-shade) 14%, transparent),
+              0 4px 8px color-mix(in srgb, var(--btn-shade) 12%, transparent);
+  --elev-btn-hover: 0 2px 4px color-mix(in srgb, var(--btn-shade) 26%, transparent),
+              0 4px 8px color-mix(in srgb, var(--btn-shade) 16%, transparent),
+              0 8px 16px color-mix(in srgb, var(--btn-shade) 14%, transparent);
+  box-sizing: border-box;
+  display: inline-grid;
+  place-items: center;
+  min-height: 36px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+  font: 600 13px/20px var(--font-sans, system-ui, sans-serif);
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 var(--btn-top), 0 0 0 1px var(--btn-edge), var(--elev-btn);
+  transition: transform 200ms var(--ease-out), box-shadow 200ms var(--ease-out);
+}
+.btn-primary, .btn.is-done {
+  --btn-bg: var(--accent);
+  --btn-fg: var(--on-accent);
+  --btn-shade: color-mix(in srgb, var(--btn-bg) 65%, black);
+  --btn-edge: transparent;
+  --btn-top: rgb(255 255 255 / .22);
+}
+.btn.is-done { --btn-bg: var(--ok, #0b7a4b); --btn-fg: #fdfdfd; }
+
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: inset 0 1px 0 var(--btn-top), 0 0 0 1px var(--btn-edge), var(--elev-btn-hover); }
+}
+.btn:active:not(:disabled) { transform: scale(.97); transition-duration: 80ms; box-shadow: 0 0 0 1px var(--btn-edge), 0 1px 2px color-mix(in srgb, var(--btn-shade) 36%, transparent); }
+.btn:focus-visible, .btn-remove:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Only a button that cannot be used loses the shadow. Busy and done keep it: use aria-disabled there, not disabled. */
+.btn:disabled { opacity: .5; cursor: not-allowed; box-shadow: 0 0 0 1px var(--btn-edge); }
+.btn[aria-disabled="true"] { cursor: default; }
+
+/* States share one cell, so the width never changes. */
+.btn-label { grid-area: 1 / 1; display: inline-flex; align-items: center; gap: 4px; visibility: hidden; opacity: 0; }
+.btn:not(.is-busy, .is-done) .btn-idle, .btn.is-busy .btn-busy, .btn.is-done .btn-done { visibility: visible; opacity: 1; transition: opacity 150ms; }
+
+/* Icons are drawings, never characters. */
+.icon { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.btn.is-done .icon path { stroke-dasharray: 1; animation: btn-draw 250ms var(--ease-out) both; }
+@keyframes btn-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+
+/* Remove button over a thumbnail; the parent needs position: relative. */
+.btn-remove {
+  position: absolute; top: -8px; right: -8px;
+  display: grid; place-items: center;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: 50%;
+  background: var(--surface); color: var(--text-muted); cursor: pointer;
+  box-shadow: 0 0 0 1px rgb(20 20 40 / .06), 0 1px 2px rgb(20 20 40 / .16), 0 2px 4px rgb(20 20 40 / .16);
+}
+.btn-remove .icon { stroke-width: 1.5; }
+.btn-remove:hover { color: var(--text); }
+
+/* On a dark page a shadow alone disappears, so the light top edge carries the relief. */
+[data-theme="dark"] .btn { --btn-shade: black; --btn-edge: rgb(255 255 255 / .08); --btn-top: rgb(255 255 255 / .12); }
+[data-theme="dark"] :is(.btn-primary, .btn.is-done) { --btn-edge: transparent; --btn-top: rgb(255 255 255 / .28); }
+[data-theme="dark"] .btn-remove { box-shadow: 0 0 0 1px rgb(255 255 255 / .12), 0 2px 4px rgb(0 0 0 / .5); }
+
+/* No reduced-motion block: the owner wants this app to animate with Windows animations off (4.6, 2026-12-28). */

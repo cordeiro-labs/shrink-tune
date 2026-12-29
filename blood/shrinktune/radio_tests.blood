@@ -1,0 +1,84 @@
+namespace shrinktune
+
+// Real ffmpeg on generated clips in a temporary folder.
+
+test "names lose accents and symbols" {
+    provide { Text } {
+        assert radio_name("João #1 [ao_vivo]") == "Joao 1 ao vivo"
+        assert radio_name("song!") == "song"
+        assert radio_name("  hello   world  ") == "hello world"
+        assert radio_name("###") == "musica" && radio_name("   ") == "musica"
+        let long = ""
+        for _ in 0..90 { long.push("a") }
+        assert radio_name(long).len() == 50
+    }
+}
+
+test "the source tag matches the one PowerShell wrote" {
+    provide { Text } {
+        assert source_tag("song!.mp4") == source_tag("SONG!.MP4")
+        assert source_tag("song.mp4") != source_tag("other.mp4")
+        assert source_tag("song!.mp4") == "radio:6fb2d376224df71f098691512ad7659f293ebf82"
+        assert source_tag("Canção É.mp4") == "radio:bee9adf00afacc9e4fae69e4e7c1d826c1d60c82"
+    }
+}
+
+test "only videos are listed, in name order" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        for name in ["gamma.avi", "alpha.MP4", "beta.mkv", "x.tmp.mp4", "note.txt"] {
+            std.sys.write_text("$dir\\$name", "x")?
+        }
+        let found = list_videos(dir)?
+        assert found.len() == 3
+        assert found[0] == "alpha.MP4" && found[1] == "beta.mkv" && found[2] == "gamma.avi"
+    }
+}
+
+test "colliding names get numbers, a silent video fails, a second run reuses" {
+    provide { std.sys.Host, Text } {
+        let t = std.r#test.TempDir.with_prefix("st ção")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        let out = "$dir\\radio"
+        std.sys.Fs.create_dir(out)?
+        assert silent_clip("$dir\\mute.mp4")
+        assert clip("$dir\\song!.mp4")
+        assert clip("$dir\\song#.mp4")
+        let before = std.sys.Fs.stat("$dir\\song!.mp4")?.len
+
+        assert convert_song("$dir\\mute.mp4", "mute.mp4", out)? is .Failed
+        assert convert_song("$dir\\song!.mp4", "song!.mp4", out)? is .Converted { .. }
+        assert convert_song("$dir\\song#.mp4", "song#.mp4", out)? is .Converted { .. }
+        assert std.sys.Fs.exists("$out\\song.mp3")? && std.sys.Fs.exists("$out\\song (2).mp3")?
+        assert comment_of("$out\\song.mp3") == source_tag("song!.mp4")
+        assert std.sys.Fs.list(out)?.len() == 2
+
+        assert convert_song("$dir\\song!.mp4", "song!.mp4", out)? is .Existing { .. }
+        assert convert_song("$dir\\song#.mp4", "song#.mp4", out)? is .Existing { .. }
+        assert std.sys.Fs.list(out)?.len() == 2
+        assert std.sys.Fs.stat("$dir\\song!.mp4")?.len == before
+    }
+}
+
+test "an old untagged song is reused, another source gets a number" {
+    provide { std.sys.Host, Text } {
+        let t = std.r#test.TempDir.with_prefix("st")?
+        let dir = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        assert clip("$dir\\old.mp4")
+        let plain: [str; 7] = ["-y", "-v", "error", "-f", "lavfi", "-i", "sine=d=2"]
+        assert ffmpeg(plain, "$dir\\old.mp3")
+        assert convert_song("$dir\\old.mp4", "old.mp4", dir)? is .Existing { .. }
+
+        assert clip("$dir\\other.mp4")
+        let tagged: [str; 9] = ["-y", "-v", "error", "-f", "lavfi", "-i", "sine=d=2", "-metadata", "comment=radio:0000"]
+        assert ffmpeg(tagged, "$dir\\other.mp3")
+        let before = std.sys.Fs.stat("$dir\\other.mp3")?.len
+        assert convert_song("$dir\\other.mp4", "other.mp4", dir)? is .Converted { .. }
+        assert std.sys.Fs.exists("$dir\\other (2).mp3")?
+        assert std.sys.Fs.stat("$dir\\other.mp3")?.len == before
+    }
+}

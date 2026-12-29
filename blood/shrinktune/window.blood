@@ -1,0 +1,424 @@
+namespace shrinktune.window
+
+// The desktop window: a Win32 window hosting WebView2, with COM calls written in Blood.
+// Vtable slots and IIDs come from WebView2.h 1.0.4443.33.
+
+extern service Host {
+    fn co_initialize(reserved: u64, model: u32) -> i32 = "CoInitializeEx";
+    fn co_free(p: u64) = "CoTaskMemFree";
+    fn local_alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc";
+    fn local_free(p: u64) -> u64 = "LocalFree";
+    fn free_console() -> i32 = "FreeConsole";
+    fn module_path(module: u64, @ptr mut name: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn dpi_aware(context: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn system_dpi() -> u32 = "GetDpiForSystem";
+    fn load_cursor(instance: u64, name: u64) -> u64 = "LoadCursorW";
+    fn load_image(instance: u64, @ptr name: [u16], kind: u32, width: i32, height: i32, flags: u32) -> u64 = "LoadImageW";
+    fn register_class(info: u64) -> u16 = "RegisterClassExW";
+    fn create_window(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn set_data(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn get_data(window: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn default_proc(window: u64, message: u32, first: u64, second: u64) -> u64 = "DefWindowProcW";
+    fn quit(code: i32) = "PostQuitMessage";
+    fn set_timer(window: u64, id: u64, milliseconds: u32, callback: u64) -> u64 = "SetTimer";
+    fn client_rect(window: u64, rect: u64) -> i32 = "GetClientRect";
+    fn get_message(msg: u64, window: u64, low: u32, high: u32) -> i32 = "GetMessageW";
+    fn translate(msg: u64) -> i32 = "TranslateMessage";
+    fn dispatch(msg: u64) -> u64 = "DispatchMessageW";
+    fn create_environment(browser: u64, @ptr user_data: [u16], options: u64, handler: u64) -> i32 = "CreateCoreWebView2EnvironmentWithOptions";
+    @c_symbol("shrinktune_window_proc") fn window_proc_fn() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+    @c_symbol("shrinktune_query") fn query_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("shrinktune_ref") fn ref_fn() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("shrinktune_environment") fn environment_fn() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("shrinktune_controller") fn controller_fn() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("shrinktune_message") fn message_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+}
+
+extern service Com {
+    @indirect fn call0(fp: u64, this: u64) -> u32;
+    @indirect fn call1(fp: u64, this: u64, a: u64) -> i32;
+    @indirect fn call2(fp: u64, this: u64, a: u64, b: u64) -> i32;
+}
+
+// State words: 0 window, 1 controller, 2 webview, 3 error, 4 page text (UTF-16), 5 event count,
+// 8.. events of two words each: a message from the page, or the path of a file it sent.
+// Callbacks only record events; the message loop does the work.
+// Handler object words: 0 vtable, 1 IID low, 2 IID high, 3 state, 4 next handler.
+
+fn word(address: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(address).read() }
+fn set_word(address: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(address).write(value) }
+fn method(object: u64, slot: u64) -> u64 needs { std.Unsafe } { word(word(object) + slot * 8) }
+
+/// A block that lives as long as the process or until `local_free`.
+fn memory(bytes: u64) -> u64 needs { Host } { Host.local_alloc(0x40, bytes) }
+
+fn utf16_block(text: str) -> u64 needs { Host, std.Unsafe } {
+    let units = shrinktune.wide(text)
+    let block = memory(units.len() * 2)
+    let chars = std.ffi.MutPtr.from_raw<u16>(block)
+    for i in 0..units.len() { chars.write_at(i, units[i]) }
+    block
+}
+
+/// Sizes the page to the window.
+fn fit(state: u64) needs { Host, Com, std.Unsafe } {
+    let controller = word(state + 8)
+    if controller == 0 { return }
+    let rect = memory(16)
+    let _ = Host.client_rect(word(state), rect)
+    // put_Bounds = 6 takes a RECT by value: on x64 that is a pointer to a copy.
+    let _ = Com.call1(method(controller, 6), controller, rect)
+    let _ = Host.local_free(rect)
+}
+
+@c_fn("shrinktune_window_proc")
+fn window_proc(window: u64, message: u32, first: u64, second: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Host, Com } {
+            if message == 0x0002 {
+                Host.quit(0)
+                return 0
+            }
+            if message == 0x0005 {
+                // GWLP_USERDATA = -21
+                let state = Host.get_data(window, -21)
+                if state != 0 { fit(state) }
+            }
+            Host.default_proc(window, message, first, second)
+        }
+    }
+}
+
+@c_fn("shrinktune_query")
+fn query(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let low = word(iid)
+        let high = word(iid + 8)
+        let known = (low == 0 && high == 0x46000000000000C0) || (low == word(this + 8) && high == word(this + 16))
+        set_word(out, if known { this } else { 0 })
+        if known { 0 } else { -2147467262 }
+    }
+}
+
+/// Handlers live for the whole process, so counting references is not needed.
+@c_fn("shrinktune_ref")
+fn keep_alive(_this: u64) -> u32 { 1 }
+
+@c_fn("shrinktune_environment")
+fn on_environment(this: u64, result: i32, environment: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Host, Com } {
+            let state = word(this + 24)
+            // ICoreWebView2Environment.CreateCoreWebView2Controller = 3
+            if result != 0 || environment == 0 || Com.call2(method(environment, 3), environment, word(state), word(this + 32)) != 0 {
+                set_word(state + 24, 1)
+            }
+        }
+    }
+    0
+}
+
+@c_fn("shrinktune_controller")
+fn on_controller(this: u64, result: i32, controller: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Host, Com } {
+            let state = word(this + 24)
+            if result != 0 || controller == 0 {
+                set_word(state + 24, 2)
+            } else {
+                let _ = Com.call0(method(controller, 1), controller)
+                set_word(state + 8, controller)
+                fit(state)
+                let out = memory(16)
+                // get_CoreWebView2 = 25, add_WebMessageReceived = 34, Navigate = 5
+                let _ = Com.call1(method(controller, 25), controller, out)
+                let webview = word(out)
+                set_word(state + 16, webview)
+                let listening = Com.call2(method(webview, 34), webview, word(this + 32), out + 8)
+                let shown = Com.call1(method(webview, 5), webview, word(state + 32))
+                if listening != 0 || shown != 0 { set_word(state + 24, 3) }
+            }
+        }
+    }
+    0
+}
+
+/// Asks an object for another interface; 0 when it does not implement it.
+fn cast(object: u64, low: u64, high: u64) -> u64 needs { Host, Com, std.Unsafe } {
+    let scratch = memory(24)
+    set_word(scratch, low)
+    set_word(scratch + 8, high)
+    let found = if Com.call2(method(object, 0), object, scratch, scratch + 16) == 0 { word(scratch + 16) } else { 0 }
+    let _ = Host.local_free(scratch)
+    found
+}
+
+fn release(object: u64) needs { Com, std.Unsafe } {
+    if object != 0 { let _ = Com.call0(method(object, 2), object) }
+}
+
+const EVENTS: u64 = 512
+
+fn record(state: u64, message: u64, path: u64) needs { Host, std.Unsafe } {
+    let count = word(state + 40)
+    if count >= EVENTS {
+        if message != 0 { Host.co_free(message) }
+        if path != 0 { Host.co_free(path) }
+        return
+    }
+    set_word(state + 64 + count * 16, message)
+    set_word(state + 72 + count * 16, path)
+    set_word(state + 40, count + 1)
+}
+
+/// Records the full path of each file the page sent, in order (0 when it has none).
+fn record_paths(state: u64, files: u64) needs { Host, Com, std.Unsafe } {
+    let scratch = memory(32)
+    // ICoreWebView2ObjectCollectionView: get_Count = 3, GetValueAtIndex = 4
+    let _ = Com.call1(method(files, 3), files, scratch)
+    let total = word(scratch) & 0xFFFFFFFF
+    for i in 0..total {
+        set_word(scratch + 8, 0)
+        set_word(scratch + 16, 0)
+        let found = scratch + 16
+        if Com.call2(method(files, 4), files, i, scratch + 8) == 0 && word(scratch + 8) != 0 {
+            // ICoreWebView2File f2c19559-6bc1-4583-a757-90021be9afec, get_Path = 3
+            let file = cast(word(scratch + 8), 0x45836bc1f2c19559, 0xecafe91b029057a7)
+            if file != 0 { let _ = Com.call1(method(file, 3), file, found) }
+            release(file)
+            release(word(scratch + 8))
+        }
+        record(state, 0, word(found))
+    }
+    let _ = Host.local_free(scratch)
+}
+
+@c_fn("shrinktune_message")
+fn on_message(this: u64, _sender: u64, args: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Host, Com } {
+            let state = word(this + 24)
+            let out = memory(16)
+            // TryGetWebMessageAsString = 5
+            if Com.call1(method(args, 5), args, out) == 0 && word(out) != 0 {
+                record(state, word(out), 0)
+            }
+            // ICoreWebView2WebMessageReceivedEventArgs2 06fc7ab7-c90c-4297-9389-33ca01cf6d5e
+            let newer = cast(args, 0x4297c90c06fc7ab7, 0x5e6dcf01ca338993)
+            if newer != 0 {
+                // get_AdditionalObjects = 6
+                if Com.call1(method(newer, 6), newer, out + 8) == 0 && word(out + 8) != 0 {
+                    record_paths(state, word(out + 8))
+                    release(word(out + 8))
+                }
+                release(newer)
+            }
+            let _ = Host.local_free(out)
+        }
+    }
+    0
+}
+
+fn post(webview: u64, text: str) needs { Host, Com, std.Unsafe } {
+    let block = utf16_block(text)
+    // PostWebMessageAsString = 33
+    let _ = Com.call1(method(webview, 33), webview, block)
+    let _ = Host.local_free(block)
+}
+
+fn wide_text(address: u64) -> str needs { std.Unsafe } {
+    let chars = std.ffi.MutPtr.from_raw<u16>(address)
+    let units = Vec.new<u16>()
+    let i: u64 = 0
+    while chars.add(i).read() != 0 {
+        units.push(chars.add(i).read())
+        i += 1
+    }
+    shrinktune.from_wide(units.view_of())
+}
+
+fn pointer_of<F>(f: std.ffi.CFn<F>) -> u64 needs { Host, std.Unsafe } {
+    let slot = memory(8)
+    std.ffi.MutPtr.from_raw<std.ffi.CFn<F>>(slot).write(f)
+    let address = word(slot)
+    let _ = Host.local_free(slot)
+    address
+}
+
+fn handler(state: u64, low: u64, high: u64, next: u64, invoke: u64) -> u64 needs { Host, std.Unsafe } {
+    let table = memory(32)
+    set_word(table, pointer_of(Host.query_fn()))
+    set_word(table + 8, pointer_of(Host.ref_fn()))
+    set_word(table + 16, pointer_of(Host.ref_fn()))
+    set_word(table + 24, invoke)
+    let object = memory(40)
+    set_word(object, table)
+    set_word(object + 8, low)
+    set_word(object + 16, high)
+    set_word(object + 24, state)
+    set_word(object + 32, next)
+    object
+}
+
+fn app_folder() -> str needs { Host } {
+    let buffer = Vec.filled<u16>(32768, 0)
+    let _ = Host.module_path(0, mut buffer.items.slice_mut(0, 32768), 32768)
+    let path = shrinktune.from_wide(buffer.view_of())
+    let cut: u64 = 0
+    let backslash: u8 = '\\'
+    for i in 0..path.len() {
+        if path.byte(i) == backslash { cut = i }
+    }
+    path[0..cut].clone()
+}
+
+fn open_window(state: u64, folder: str) -> bool needs { Host, std.Unsafe } {
+    let name = shrinktune.wide("ShrinkTuneWindow")
+    let title = shrinktune.wide("ShrinkTune")
+    let icon_path = shrinktune.wide("$folder\\ShrinkTune.ico")
+    // LR_LOADFROMFILE | LR_DEFAULTSIZE
+    let icon = Host.load_image(0, icon_path.view_of(), 1, 0, 0, 0x50)
+    // WNDCLASSEXW, 80 bytes on x64.
+    let info = memory(80)
+    set_word(info, 80)
+    set_word(info + 8, pointer_of(Host.window_proc_fn()))
+    set_word(info + 32, icon)
+    set_word(info + 40, Host.load_cursor(0, 32512))
+    set_word(info + 48, 6)
+    set_word(info + 64, utf16_block("ShrinkTuneWindow"))
+    set_word(info + 72, icon)
+    if Host.register_class(info) == 0 { return false }
+    let dpi = Host.system_dpi()
+    let width = (940 * dpi / 96).to_i32()
+    let height = (680 * dpi / 96).to_i32()
+    // WS_OVERLAPPEDWINDOW | WS_VISIBLE, at CW_USEDEFAULT
+    let window = Host.create_window(0, name.view_of(), title.view_of(), 0x10CF0000, -2147483648, -2147483648, width, height, 0, 0, 0, 0)
+    set_word(state, window)
+    if window != 0 { let _ = Host.set_data(window, -21, state) }
+    window != 0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { Host, Com, Tools, Dialog, shrinktune.Win, shrinktune.Text } {
+            let _ = Host.free_console()
+            let _ = Host.dpi_aware(-4)
+            let _ = Host.co_initialize(0, 2)
+            let folder = app_folder()
+            let state = memory(64 + EVENTS * 16)
+            let built = try { std.sys.Fs.read_text("$folder\\ui.html")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            let page = if built.is_empty() { "data:text/html,<h1>ui.html is missing next to ShrinkTune.exe</h1>" } else { shrinktune.file_url("$folder\\ui.html") }
+            set_word(state + 32, utf16_block(page))
+            if !open_window(state, folder) { return 1 }
+
+            // Handlers: message 57213f19-00e6-49fa-8e07-898ea01ecbd2, controller 6c4819f3-c9b7-4260-8127-c9f5bde7f68c, environment 4e8a3389-c9d8-4bd2-b6b5-124fee6cc14d
+            let message = handler(state, 0x49fa00e657213f19, 0xd2cb1ea08e89078e, 0, pointer_of(Host.message_fn()))
+            let controller = handler(state, 0x4260c9b76c4819f3, 0x8cf6e7bdf5c92781, message, pointer_of(Host.controller_fn()))
+            let environment = handler(state, 0x4bd2c9d84e8a3389, 0x4dc16cee4f12b5b6, controller, pointer_of(Host.environment_fn()))
+            let local = std.sys.Env.var("LOCALAPPDATA") ?? "."
+            let data = shrinktune.wide("$local\\ShrinkTune\\webview")
+            if Host.create_environment(0, data.view_of(), 0, environment) != 0 { return 2 }
+
+            let _ = Host.set_timer(word(state), 1, 150, 0)
+            let profile = std.sys.Env.var("USERPROFILE") ?? "."
+            let videos = shrinktune.wide("$profile\\Videos")
+            let _ = Tools.create_folder(videos.view_of(), 0)
+            let own = shrinktune.wide("$local\\ShrinkTune")
+            let _ = Tools.create_folder(own.view_of(), 0)
+            let app_data = shrinktune.wide("$local\\ShrinkTune\\work")
+            let _ = Tools.create_folder(app_data.view_of(), 0)
+            let settings = "$local\\ShrinkTune\\output.txt"
+            // SHRINKTUNE_OUTPUT points automated runs at a test folder.
+            let output = std.sys.Env.var("SHRINKTUNE_OUTPUT") ?? saved_folder(settings, "$profile\\Videos\\ShrinkTune")
+            let engine = Engine {
+                jobs: Vec.new<Job>(),
+                cancelled: Vec.new<u64>(),
+                output: output.clone(),
+                ready: usable(output),
+                work: "$local\\ShrinkTune\\work\\${Tools.process_id()}",
+                out: Vec.new<str>(),
+            }
+
+            let msg = memory(64)
+            let next_id: u64 = 0
+            let status: u8 = 0
+            while Host.get_message(msg, 0, 0, 0) > 0 {
+                let _ = Host.translate(msg)
+                let _ = Host.dispatch(msg)
+                if word(state + 24) != 0 {
+                    status = 3
+                    break
+                }
+                let webview = word(state + 16)
+                if webview == 0 { continue }
+                let count = word(state + 40)
+                let choose = false
+                for i in 0..count {
+                    let message = word(state + 64 + i * 16)
+                    let path = word(state + 72 + i * 16)
+                    if message != 0 {
+                        let text = wide_text(message)
+                        Host.co_free(message)
+                        if text == "ready" {
+                            engine.out.push(folder_message(engine.output, engine.ready))
+                        } else if text == "open" {
+                            shrinktune.open_folder(engine.output)
+                        } else if text == "open:radio" {
+                            let radio = "${engine.output}\\Radio"
+                            let name = shrinktune.wide(radio)
+                            let _ = Tools.create_folder(name.view_of(), 0)
+                            shrinktune.open_folder(radio)
+                        } else if text.starts_with("codec:") {
+                            engine.av1 = text == "codec:av1"
+                        } else if text.starts_with("level:") {
+                            engine.level = if text == "level:light" { 0 } else if text == "level:strong" { 2 } else { 1 }
+                        } else if text.starts_with("rate:") {
+                            engine.rate = if text == "rate:128" { 128 } else { 192 }
+                        } else if text.starts_with("recycle:") {
+                            engine.recycle = text == "recycle:1"
+                        } else if text.starts_with("kind:") {
+                            let kind = text[5..text.len()].clone()
+                            engine.kind = if kind == "video" { "" } else { kind }
+                        } else if text == "choose" {
+                            choose = true
+                        } else if text.starts_with("add:") {
+                            next_id = number(text[4..text.len()].clone())
+                        } else if text.starts_with("cancel:") {
+                            cancel(mut engine, number(text[7..text.len()].clone()))
+                        }
+                    } else {
+                        if path != 0 {
+                            enqueue(mut engine, next_id, wide_text(path))
+                            Host.co_free(path)
+                        } else {
+                            engine.out.push("$next_id|failed|this file has no path on disk")
+                        }
+                        next_id += 1
+                    }
+                }
+                set_word(state + 40, 0)
+                pump(mut engine)
+                for line in engine.out { post(webview, line) }
+                engine.out = Vec.new<str>()
+                // Opened after the events are consumed: the picker runs its own message loop.
+                if choose && pick_folder(word(state)) is .Some(folder) {
+                    engine.output = folder.clone()
+                    engine.ready = usable(folder)
+                    let _ = remember_folder(settings, folder)
+                    post(webview, folder_message(engine.output, engine.ready))
+                }
+            }
+            shutdown(mut engine)
+            status
+        }
+    }
+}
+
+fn folder_message(folder: str, ready: bool) -> str {
+    let state = if ready { "folder" } else { "unusable" }
+    "0|$state|$folder"
+}
+
+fn number(text: str) -> u64 {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}

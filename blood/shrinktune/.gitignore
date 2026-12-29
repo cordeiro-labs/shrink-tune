@@ -1,0 +1,7 @@
+*.exe
+*.pdb
+config.txt
+conversao.log
+processados.txt
+vendor/
+dist/

@@ -1,0 +1,106 @@
+namespace spike
+
+extern service Win {
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    fn volume_name(@ptr root: [u16], @ptr mut name: [u16], cch: u32) -> i32 = "GetVolumeNameForVolumeMountPointW";
+    fn reg_value(key: u64, @ptr sub: [u16], @ptr value: [u16], flags: u32, kind: u64, @ptr mut data: [u32], @ptr mut size: [u32]) -> i32 = "RegGetValueW";
+    fn local_alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc";
+    fn local_free(p: u64) -> u64 = "LocalFree";
+    fn file_operation(op: u64) -> i32 = "SHFileOperationW";
+    @c_symbol("shrinktune_count_window") fn counter_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    fn enum_windows(cb: std.ffi.CFn<fn(u64, u64) -> i32>, state: u64) -> i32 = "EnumWindows";
+    fn query_format(index: u32, @ptr mut name: [u16], @ptr mut major: [u8], @ptr mut minor: [u8], @ptr mut latest: [u8]) -> u8 = "QueryAvailableFileSystemFormat";
+}
+
+@c_fn("shrinktune_count_window")
+fn count_window(_window: u64, state: u64) -> i32 {
+    provide { std.Unsafe } {
+        let counter = std.ffi.MutPtr.from_raw<u64>(state)
+        counter.write(counter.read() + 1)
+    }
+    1
+}
+
+pub fn wide(s: str) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    for c in s.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000
+            out.push((0xD800 + v / 0x400).to_u16())
+            out.push((0xDC00 + v % 0x400).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+fn narrow(units: [u16]) -> str {
+    let out = ""
+    for u in units {
+        if u == 0 { break }
+        if u < 128 { out.push("${std.text.from_utf8([u.to_u8()]) ?? ""}") }
+    }
+    out
+}
+
+/// SHFILEOPSTRUCTW on x64 as seven 8-byte words.
+fn recycle(path: str) -> i32 needs { Win, std.Unsafe } {
+    let units = wide(path)
+    units.push(0)
+    let from = Win.local_alloc(0x40, units.len() * 2)
+    let chars = std.ffi.MutPtr.from_raw<u16>(from)
+    for i in 0..units.len() { chars.write_at(i, units[i]) }
+    let op = Win.local_alloc(0x40, 56)
+    let words = std.ffi.MutPtr.from_raw<u64>(op)
+    words.write_at(1, 3)
+    words.write_at(2, from)
+    words.write_at(4, 0x454)
+    let code = Win.file_operation(op)
+    Win.local_free(op)
+    Win.local_free(from)
+    code
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.NotFound } {
+    provide { Win, std.Unsafe } {
+        let root = wide("C:\\")
+        let name = Vec.filled<u16>(64, 0)
+        let ok = Win.volume_name(root.view_of(), mut name.items.slice_mut(0, 64), 64)
+        let volume = narrow(name.view_of())
+        std.sys.Stdio.write_out("1.1 type=${Win.drive_type(root.view_of())} ok=$ok volume=$volume\n")?
+
+        let guid = volume[volume.find("{")?..volume.len() - 1].clone()
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\$guid")
+        let value = wide("MaxCapacity")
+        let data: [u32; 1] = [0]
+        let size: [u32; 1] = [4]
+        let status = Win.reg_value(0xFFFFFFFF80000001, sub.view_of(), value.view_of(), 0x10, 0, mut data, mut size)
+        std.sys.Stdio.write_out("1.2 status=$status max_mb=${data[0]}\n")?
+
+        let probe = std.sys.command("ffprobe")
+        for arg in ["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", "clip ação.mp4"] {
+            probe.args.push(arg.clone())
+        }
+        let out = std.sys.Process.run(probe)?
+        std.sys.Stdio.write_out("1.3 ${out.stdout}")?
+
+        let temp = std.sys.Env.var("TEMP") ?? ""
+        let victim = "$temp\\shrinktune spike ação.txt"
+        std.sys.write_text(victim, "spike")?
+        let code = recycle(victim)
+        std.sys.Stdio.write_out("1.4 code=$code still_there=${std.sys.Fs.exists(victim)?}\n")?
+
+        let counter = Win.local_alloc(0x40, 8)
+        let enumerated = Win.enum_windows(Win.counter_fn(), counter)
+        let windows = std.ffi.MutPtr.from_raw<u64>(counter).read()
+        Win.local_free(counter)
+        let format_name = Vec.filled<u16>(32, 0)
+        let major: [u8; 1] = [0]
+        let minor: [u8; 1] = [0]
+        let latest: [u8; 1] = [0]
+        let found = Win.query_format(0, mut format_name.items.slice_mut(0, 32), mut major, mut minor, mut latest)
+        std.sys.Stdio.write_out("1.5 callback=$enumerated windows=$windows fmifs=$found first=${narrow(format_name.view_of())}\n")?
+    }
+}

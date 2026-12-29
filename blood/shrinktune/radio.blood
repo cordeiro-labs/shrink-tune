@@ -1,0 +1,188 @@
+namespace shrinktune
+
+// MP3 files for the radio: short ASCII names, 128 kbps CBR. Videos are only read.
+
+extern service Text {
+    fn normalize(form: i32, @ptr src: [u16], src_len: i32, @ptr mut dst: [u16], dst_len: i32) -> i32 = "NormalizeString";
+    fn map_case(@ptr locale: [u16], flags: u32, @ptr src: [u16], src_len: i32, @ptr mut dst: [u16], dst_len: i32, version: u64, reserved: u64, sort: u64) -> i32 = "LCMapStringEx";
+    fn hash(algorithm: u64, secret: u64, secret_len: u32, @ptr input: [u8], input_len: u32, @ptr mut output: [u8], output_len: u32) -> i32 = "BCryptHash";
+}
+
+const TAG_PREFIX: str = "radio:"
+const NAME_LIMIT: u64 = 50
+
+/// `ã` becomes `a` plus a mark, so that the ASCII filter keeps the letter.
+fn decompose(text: str) -> str needs { Text } {
+    if text.is_empty() { return "" }
+    let source = wide(text)
+    let buf = Vec.filled<u16>(4096, 0)
+    // Form D. A length of -1 takes the NUL too.
+    let written = Text.normalize(2, source.view_of(), -1, mut buf.items.slice_mut(0, 4096), 4096)
+    if written <= 0 { return text.clone() }
+    from_wide(buf.view_of())
+}
+
+/// Lowercase for any letter, the same on every locale.
+fn lower_invariant(text: str) -> str needs { Text } {
+    if text.is_empty() { return "" }
+    let source = wide(text)
+    let locale = wide("")
+    let buf = Vec.filled<u16>(4096, 0)
+    let written = Text.map_case(locale.view_of(), 0x100, source.view_of(), -1, mut buf.items.slice_mut(0, 4096), 4096, 0, 0, 0)
+    if written <= 0 { return text.clone() }
+    from_wide(buf.view_of())
+}
+
+pub fn radio_name(name: str) -> str needs { Text } {
+    let out = ""
+    let pending = false
+    for c in decompose(name).chars() {
+        let space = c == 32 || c == 95 || (c >= 9 && c <= 13) || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x3000
+        if space {
+            pending = !out.is_empty()
+            continue
+        }
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let digit = c >= 48 && c <= 57
+        let symbol = c == 38 || c == 40 || c == 41 || c == 44 || c == 45
+        if !letter && !digit && !symbol { continue }
+        if pending {
+            out.push(" ")
+            pending = false
+        }
+        std.text.push_char(mut out, std.text.Char(c))
+    }
+    if out.len() > NAME_LIMIT { out = out[0..NAME_LIMIT].trim().clone() }
+    if out.is_empty() { return "musica" }
+    out
+}
+
+/// `radio:<sha1 of the lowercase file name>`, the tag the older versions wrote.
+pub fn source_tag(file_name: str) -> str needs { Text } {
+    let input = std.bytes.of_str(lower_invariant(file_name))
+    let digest = Vec.filled<u8>(20, 0)
+    // 0x31 is the built-in SHA-1 algorithm handle.
+    let _ = Text.hash(0x31, 0, 0, input.view_of(), input.len().to_u32(), mut digest.items.slice_mut(0, 20), 20)
+    let out = TAG_PREFIX.clone()
+    let hex = "0123456789abcdef"
+    for byte in digest.view_of() {
+        let high = (byte / 16).to_u64()
+        let low = (byte % 16).to_u64()
+        out.push(hex[high..high + 1])
+        out.push(hex[low..low + 1])
+    }
+    out
+}
+
+/// The file name without its last extension.
+pub fn stem(name: str) -> str {
+    let cut = name.len()
+    let dot: u8 = '.'
+    for i in 0..name.len() {
+        if name.byte(i) == dot { cut = i }
+    }
+    name[0..cut].clone()
+}
+
+pub fn is_video_name(name: str) -> bool {
+    let low = lower(name)
+    if low.ends_with(".tmp.mp4") { return false }
+    for ext in [".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v"] {
+        if low.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn list_videos(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = Vec.new<str>()
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind == std.sys.FileKind.File && is_video_name(entry.name) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort_by { (a: str, b: str) -> Ordering => lower(a).cmp(lower(b)) }
+    names
+}
+
+pub enum Song {
+    Existing { path: str },
+    Converted { path: str },
+    Failed,
+}
+
+/// Seconds of the first audio stream, or of the file; 0 when unknown.
+fn audio_seconds(path: str) -> f64 needs { std.sys.Process } {
+    for entry in ["stream=duration", "format=duration"] {
+        let fixed: [str; 6] = ["-v", "error", "-select_streams", "a:0", "-of", "default=nw=1:nk=1"]
+        let args = words(fixed)
+        args.push("-show_entries")
+        args.push(entry.clone())
+        args.push(path.clone())
+        let ran = run_tool("ffprobe", args, false)
+        if !ran.ok { continue }
+        for line in ran.out.lines() {
+            let value = try { std.num.parse_f64(line.trim())? } catch { std.Malformed { .. } => 0.0 }
+            if value > 0.0 { return value }
+            break
+        }
+    }
+    0.0
+}
+
+fn comment_of(path: str) -> str needs { std.sys.Process } {
+    let fixed: [str; 6] = ["-v", "error", "-show_entries", "format_tags=comment", "-of", "default=nw=1:nk=1"]
+    let args = words(fixed)
+    args.push(path.clone())
+    let ran = run_tool("ffprobe", args, false)
+    for line in ran.out.lines() { return line.trim().clone() }
+    ""
+}
+
+/// One video to one MP3 in `output`. An existing file is never overwritten.
+pub fn convert_song(video: str, file_name: str, output: str) -> Song needs { Text, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tag = source_tag(file_name)
+    let base = radio_name(stem(file_name))
+    let source_seconds = audio_seconds(video)
+
+    let name = base.clone()
+    let number: u64 = 1
+    loop () {
+        let target = "$output\\$name.mp3"
+        if !std.sys.Fs.exists(target)? { break }
+        let found = comment_of(target)
+        let same_source = same(found, tag)
+        // A song made before the tag existed counts if the length matches.
+        if !same_source && !lower(found).starts_with(TAG_PREFIX) {
+            let diff = audio_seconds(target) - source_seconds
+            same_source = diff >= -2.0 && diff <= 2.0
+        }
+        if same_source { return .Existing { path: target } }
+        number = number + 1
+        name = "$base ($number)"
+        continue()
+    }
+
+    let target = "$output\\$name.mp3"
+    let temp = "$output\\$name.tmp.mp3"
+    let args = Vec.new<str>()
+    for a in ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"] { args.push(a.clone()) }
+    args.push(video.clone())
+    for a in ["-map", "a:0", "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100", "-id3v2_version", "3", "-metadata"] {
+        args.push(a.clone())
+    }
+    args.push("comment=$tag")
+    args.push(temp.clone())
+    let ran = run_tool("ffmpeg", args, false)
+
+    let ok = ran.ok && std.sys.Fs.exists(temp)?
+    if ok {
+        let seconds = audio_seconds(temp)
+        ok = seconds > 0.0 && seconds >= source_seconds - 2.0
+    }
+    if ok && !std.sys.Fs.exists(target)? {
+        std.sys.Fs.rename(temp, target)?
+        return .Converted { path: target }
+    }
+    let _ = discard(temp)
+    .Failed
+}

@@ -1,0 +1,71 @@
+namespace shrinktune.window
+
+// The output folder: the Windows folder picker, the saved choice and the write check.
+
+extern service Dialog {
+    fn create(@ptr class: [u8], outer: u64, context: u32, @ptr iid: [u8], out: u64) -> i32 = "CoCreateInstance";
+}
+
+/// The folder chosen in the Windows picker, or `.None` when the user cancels.
+fn pick_folder(owner: u64) -> Option<str> needs { Dialog, Host, Com, std.Unsafe } {
+    // CLSID_FileOpenDialog dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7
+    let class: [u8; 16] = [0x9C, 0x5A, 0x1C, 0xDC, 0x8A, 0xE8, 0xDE, 0x4D, 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]
+    // IID_IFileOpenDialog d57c7288-d4ad-4768-be02-9d969532d960
+    let iid: [u8; 16] = [0x88, 0x72, 0x7C, 0xD5, 0xAD, 0xD4, 0x68, 0x47, 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60]
+    let out = memory(32)
+    let chosen: Option<str> = if Dialog.create(class, 0, 1, iid, out) == 0 {
+        let dialog = word(out)
+        // SetOptions = 9 (FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM), Show = 3, GetResult = 20
+        let _ = Com.call1(method(dialog, 9), dialog, 0x60)
+        let picked: Option<str> = if Com.call1(method(dialog, 3), dialog, owner) == 0 && Com.call1(method(dialog, 20), dialog, out + 8) == 0 {
+            let item = word(out + 8)
+            // IShellItem.GetDisplayName = 5 (SIGDN_FILESYSPATH)
+            let path: Option<str> = if Com.call2(method(item, 5), item, 0x80058000, out + 16) == 0 {
+                let text = wide_text(word(out + 16))
+                Host.co_free(word(out + 16))
+                Option.Some(text)
+            } else {
+                Option.None
+            }
+            release(item)
+            path
+        } else {
+            Option.None
+        }
+        release(dialog)
+        picked
+    } else {
+        Option.None
+    }
+    let _ = Host.local_free(out)
+    chosen
+}
+
+/// Creates the folder when needed and proves that a file can be written in it.
+fn usable(folder: str) -> bool needs { Tools, std.sys.Fs } {
+    let wide_folder = shrinktune.wide(folder)
+    let _ = Tools.create_folder(wide_folder.view_of(), 0)
+    let probe = "$folder\\.shrinktune-${Tools.process_id()}.tmp.mp4"
+    try {
+        std.sys.write_text(probe, "")?
+        std.sys.Fs.remove(probe)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// The folder saved by an earlier run, or `fallback`.
+fn saved_folder(settings: str, fallback: str) -> str needs { std.sys.Fs } {
+    let saved = (text_of(settings) ?? "").trim().clone()
+    if saved.is_empty() { fallback.clone() } else { saved }
+}
+
+fn remember_folder(settings: str, folder: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(settings, folder)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

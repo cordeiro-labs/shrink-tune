@@ -1,0 +1,196 @@
+namespace shrinktune
+
+// Every direct Windows call of the converter, and nothing else.
+
+extern service Win {
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    fn volume_name(@ptr root: [u16], @ptr mut name: [u16], cch: u32) -> i32 = "GetVolumeNameForVolumeMountPointW";
+    fn module_path(module: u64, @ptr mut name: [u16], cch: u32) -> u32 = "GetModuleFileNameW";
+    fn expand(@ptr src: [u16], @ptr mut dst: [u16], cch: u32) -> u32 = "ExpandEnvironmentStringsW";
+    fn set_output_cp(cp: u32) -> i32 = "SetConsoleOutputCP";
+    fn std_handle(id: u32) -> u64 = "GetStdHandle";
+    fn read_console(handle: u64, @ptr mut buf: [u16], cch: u32, @ptr mut read: [u32], control: u64) -> i32 = "ReadConsoleW";
+    fn local_alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc";
+    fn local_free(p: u64) -> u64 = "LocalFree";
+    fn reg_value(key: u64, @ptr sub: [u16], @ptr value: [u16], flags: u32, kind: u64, @ptr mut data: [u32], @ptr mut size: [u32]) -> i32 = "RegGetValueW";
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn file_operation(op: u64) -> i32 = "SHFileOperationW";
+    fn shell_open(window: u64, @ptr verb: [u16], @ptr file: [u16], params: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW";
+}
+
+const CURRENT_USER: u64 = 0xFFFFFFFF80000001
+const LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002
+const EXPLORER: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\"
+const POLICIES: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+
+pub fn wide(s: str) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    for c in s.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000
+            out.push((0xD800 + v / 0x400).to_u16())
+            out.push((0xDC00 + v % 0x400).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+/// UTF-16 up to the first NUL.
+pub fn from_wide(units: [u16]) -> str {
+    let out = ""
+    let high: u32 = 0
+    for u in units {
+        if u == 0 { break }
+        let c = u.to_u32()
+        if c >= 0xD800 && c < 0xDC00 {
+            high = c
+        } else if c >= 0xDC00 && c < 0xE000 {
+            std.text.push_char(mut out, std.text.Char(0x10000 + (high - 0xD800) * 0x400 + (c - 0xDC00)))
+        } else {
+            std.text.push_char(mut out, std.text.Char(c))
+        }
+    }
+    out
+}
+
+pub fn exe_folder() -> str needs { Win } {
+    let buf = Vec.filled<u16>(32768, 0)
+    let _ = Win.module_path(0, mut buf.items.slice_mut(0, 32768), 32768)
+    let path = from_wide(buf.view_of())
+    let cut: u64 = 0
+    let backslash: u8 = '\\'
+    for i in 0..path.len() {
+        if path.byte(i) == backslash { cut = i }
+    }
+    path[0..cut].clone()
+}
+
+pub fn expand_variables(text: str) -> str needs { Win } {
+    let source = wide(text)
+    let buf = Vec.filled<u16>(32768, 0)
+    let written = Win.expand(source.view_of(), mut buf.items.slice_mut(0, 32768), 32768)
+    if written == 0 || written > 32768 { return text.clone() }
+    from_wide(buf.view_of())
+}
+
+pub fn open_folder(folder: str) needs { Win } {
+    // e2e.ps1 sets this, so a test run opens no Explorer windows.
+    if expand_variables("%SHRINKTUNE_NO_OPEN%") == "1" { return }
+    let verb = wide("open")
+    let file = wide(folder)
+    let _ = Win.shell_open(0, verb.view_of(), file.view_of(), 0, 0, 1)
+}
+
+/// A line typed by the user; `.None` at end of input.
+pub fn read_line() -> Option<str> needs { Win, std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = Vec.filled<u16>(2048, 0)
+    let count: [u32; 1] = [0]
+    let ok = Win.read_console(Win.std_handle(0xFFFFFFF6), mut buf.items.slice_mut(0, 2047), 2047, mut count, 0)
+    if ok != 0 {
+        if count[0] == 0 { return .None }
+        return .Some(from_wide(buf.view_of()).replace("\r", "").replace("\n", ""))
+    }
+    // Input is redirected: take one byte at a time, so later lines stay unread.
+    let line = std.bytes.Bytes.new()
+    let seen = false
+    loop () {
+        let one = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut one, 1)? == 0 { break }
+        seen = true
+        let byte = one.view_of()[0]
+        if byte == 10 { break }
+        if byte != 13 { line.push_byte(byte) }
+        continue()
+    }
+    if !seen { return .None }
+    try { .Some(line.to_str()?) } catch { std.Malformed { .. } => .Some("") }
+}
+
+@derive(Copy)
+struct RegRead {
+    status: i32,
+    value: u32,
+}
+
+fn reg_dword(root: u64, key: str, name: str) -> RegRead needs { Win } {
+    let sub = wide(key)
+    let value = wide(name)
+    let data: [u32; 1] = [0]
+    let size: [u32; 1] = [4]
+    let status = Win.reg_value(root, sub.view_of(), value.view_of(), 0x10, 0, mut data, mut size)
+    RegRead { status, value: data[0] }
+}
+
+fn drive_root(path: str) -> Option<str> {
+    if path.len() < 3 || path[1..3] != ":\\" { return .None }
+    .Some(path[0..3].clone())
+}
+
+/// Why the original must not be recycled, or `.None` when the bin will hold it.
+/// Windows deletes for good, silently, what the bin cannot hold, so any doubt blocks.
+pub fn bin_blocker(path: str, len: u64) -> Option<str> needs { Win } {
+    if path.len() >= 260 { return .Some("the path is too long for the Recycle Bin") }
+    let .Some(root) = drive_root(path) else { return .Some("the folder is not on a local fixed drive") }
+    let file_wide = wide(path)
+    let flags = Win.attributes(file_wide.view_of())
+    if flags == 0xFFFFFFFF { return .Some("the original could not be checked") }
+    if flags % 2 == 1 { return .Some("the original is read-only") }
+    let root_wide = wide(root)
+    if Win.drive_type(root_wide.view_of()) != 3 { return .Some("the folder is not on a local fixed drive") }
+
+    for hive in [CURRENT_USER, LOCAL_MACHINE] {
+        let policy = reg_dword(hive, POLICIES, "NoRecycleFiles")
+        if policy.status == 0 && policy.value != 0 { return .Some("the Recycle Bin is disabled by policy") }
+        if policy.status != 0 && policy.status != 2 { return .Some("the Recycle Bin settings could not be read") }
+    }
+
+    let name = Vec.filled<u16>(64, 0)
+    if Win.volume_name(root_wide.view_of(), mut name.items.slice_mut(0, 64), 64) == 0 {
+        return .Some("the drive volume could not be identified")
+    }
+    let volume = from_wide(name.view_of())
+    let start = try { volume.find("{")? } catch { NotFound => volume.len() }
+    let end = try { volume.find("}")? } catch { NotFound => 0 }
+    if start >= end { return .Some("the drive volume could not be identified") }
+    let guid = volume[start..end + 1].clone()
+    let key = "$EXPLORER${lower(guid)}"
+
+    let nuke = reg_dword(CURRENT_USER, key, "NukeOnDelete")
+    if nuke.status == 0 && nuke.value != 0 { return .Some("the Recycle Bin is disabled for this drive") }
+    if nuke.status != 0 && nuke.status != 2 { return .Some("the Recycle Bin settings could not be read") }
+
+    let capacity = reg_dword(CURRENT_USER, key, "MaxCapacity")
+    if capacity.status != 0 || capacity.value == 0 {
+        return .Some("the Recycle Bin capacity for this drive could not be read")
+    }
+    if !fits_bin(len, capacity.value.to_u64()) {
+        return .Some("the file is larger than the Recycle Bin capacity")
+    }
+    .None
+}
+
+/// Sends one file to the Recycle Bin. True only when it is gone from its place.
+/// Call `bin_blocker` first.
+pub fn recycle(path: str) -> bool needs { Win, std.Unsafe, std.sys.Fs } fails { std.sys.IoError } {
+    // `pFrom` is a list: it needs a second NUL.
+    let units = wide(path)
+    units.push(0)
+    let from = Win.local_alloc(0x40, units.len() * 2)
+    let chars = std.ffi.MutPtr.from_raw<u16>(from)
+    for i in 0..units.len() { chars.write_at(i, units[i]) }
+    // SHFILEOPSTRUCTW on x64 as seven 8-byte words: delete, with undo, no
+    // prompts, but still warn if Windows would delete for good.
+    let op = Win.local_alloc(0x40, 56)
+    let words = std.ffi.MutPtr.from_raw<u64>(op)
+    words.write_at(1, 3)
+    words.write_at(2, from)
+    words.write_at(4, 0x4454)
+    let code = Win.file_operation(op)
+    let aborted = words.read_at(4) >> 32 != 0
+    let _ = Win.local_free(op)
+    let _ = Win.local_free(from)
+    code == 0 && !aborted && !std.sys.Fs.exists(path)?
+}
